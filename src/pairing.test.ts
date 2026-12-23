@@ -417,6 +417,19 @@ describe('sign-in', () => {
     expect(server.pairing.isActive(grantId)).toBe(false);
   });
 
+  it('goes by the refresh token still in use when the clock was set back', async () => {
+    const began = Date.now();
+    at(began, 10 * DAY);
+    const tokens = await server.connect();
+    const grantId =
+      server.pairing.authenticate(`Bearer ${tokens.access_token}`)?.grantId ??
+      '';
+    at(began, 0);
+    await tokensOf(await server.renew(tokens.refresh_token));
+    at(began, 31 * DAY);
+    expect(server.pairing.isActive(grantId)).toBe(false);
+  });
+
   it('keeps the connection across a restart, and drops it for good when the endpoint changes', async () => {
     const tokens = await server.connect();
     await server.stop();

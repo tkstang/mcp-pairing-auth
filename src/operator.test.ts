@@ -114,6 +114,14 @@ describe('the database file', () => {
     other.close();
   });
 
+  it('is refused at a relative path, which each process would resolve its own way', () => {
+    for (const database of ['pairing.sqlite', ':memory:']) {
+      expect(() => revoke({ ...server.operator, database })).toThrowError(
+        expect.objectContaining({ code: 'invalid_option' }),
+      );
+    }
+  });
+
   it('is refused when its directory is missing', () => {
     expect(() =>
       revoke({

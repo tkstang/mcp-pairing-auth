@@ -1,6 +1,6 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, lstatSync, openSync, type Stats } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { PairingError } from './errors.js';
@@ -74,7 +74,7 @@ interface PairingRow {
   code_expires_at: number | null;
   exchanged_at: number | null;
   renewed_at: number | null;
-  /** When the newest refresh token expires: the one not used yet. */
+  /** When the refresh token that can still be used expires. */
   refresh_expires_at: number | null;
 }
 
@@ -93,7 +93,7 @@ export class PairingStore {
    * other process holds the file's lock.
    */
   constructor(path: string, endpoint: string, busyTimeoutMs: number) {
-    this.#database = openPrivate(resolve(path), busyTimeoutMs);
+    this.#database = openPrivate(path, busyTimeoutMs);
     this.#endpoint = endpoint;
   }
 
@@ -262,6 +262,8 @@ export class PairingStore {
       `SELECT p.*, (
          SELECT max(expires_at) FROM tokens t
          WHERE t.grant_id = p.grant_id AND t.kind = 'refresh'
+           -- A used one can expire later, if the clock was set back since.
+           AND t.used_at IS NULL
        ) AS refresh_expires_at
        FROM pairing p WHERE p.endpoint = ?`,
       this.#endpoint,
@@ -325,6 +327,13 @@ function immediately<T>(database: DatabaseSync, body: () => T): T {
  * user's that no one else can write.
  */
 function openPrivate(path: string, busyTimeoutMs: number): DatabaseSync {
+  // The server and the owner's command seldom start in the same directory.
+  if (!isAbsolute(path)) {
+    throw new PairingError(
+      'invalid_option',
+      'database must be an absolute path',
+    );
+  }
   const directory = statOf(dirname(path));
   if (directory === undefined || !directory.isDirectory()) {
     throw new PairingError(

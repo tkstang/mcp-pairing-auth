@@ -49,7 +49,10 @@ const METHODS: Readonly<Record<Route, readonly string[]>> = {
 export interface PairingOptions extends PageOptions {
   /** The public URL of the MCP endpoint, exactly as ChatGPT is given it. */
   readonly endpoint: string;
-  /** This package's own SQLite file. Created if missing, in an existing directory. */
+  /**
+   * The absolute path of this package's own SQLite file. Created if missing, in
+   * an existing directory.
+   */
   readonly database: string;
   /** Called once per sign-in request, for a log. What it throws is ignored. */
   readonly onEvent?: (event: PairingEvent) => void;
@@ -558,11 +561,9 @@ export class Pairing {
   /** A log that fails must not take the server down with it. */
   #report(event: PairingEvent): void {
     try {
-      // An async function is a valid `onEvent` too.
       const logged: unknown = this.#options.onEvent?.(event);
-      if (logged instanceof Promise) {
-        logged.catch(() => undefined);
-      }
+      // An async function is a valid `onEvent` too.
+      Promise.resolve(logged).catch(() => undefined);
     } catch {
       // Ignored, as documented.
     }
