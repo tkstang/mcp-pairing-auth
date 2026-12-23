@@ -1,7 +1,8 @@
+import { checkClients, type PairingClient } from './clients.js';
 import { addressesOf } from './endpoint.js';
 import { PairingError } from './errors.js';
 import { hashPairingCode, newPairingCode } from './secrets.js';
-import { PairingStore } from './store.js';
+import { PairingStore, type PairingRow } from './store.js';
 
 /** How long a pairing code can be used. */
 const PAIRING_TTL_MS = 10 * 60 * 1000;
@@ -9,10 +10,11 @@ const PAIRING_TTL_MS = 10 * 60 * 1000;
 /** A command can wait for the server; nothing else is waiting on it. */
 const BUSY_TIMEOUT_MS = 2000;
 
-/** The same `endpoint` and `database` the server is opened with. */
+/** The same values the server is opened with. */
 export interface OperatorOptions {
   readonly endpoint: string;
   readonly database: string;
+  readonly clients: readonly PairingClient[];
 }
 
 /** Where `pair` prints: `process.stdout`, or anything shaped like it. */
@@ -22,21 +24,24 @@ export interface Terminal {
 }
 
 export interface PairingStatus {
+  /** The client's `id`. */
+  readonly client: string;
   /**
-   * `waiting`: a pairing code or sign-in is open. `connected`: ChatGPT can
-   * still renew its access.
+   * `waiting`: a pairing code or sign-in is open. `connected`: the client
+   * can still renew its access.
    */
   readonly state: 'none' | 'waiting' | 'connected';
   /** When the pairing code was minted. */
   readonly pairedAt?: Date;
-  /** When ChatGPT last renewed, once it has. */
+  /** When the client last renewed, once it has. */
   readonly renewedAt?: Date;
   /** When the code, or a connection that is not renewed, runs out. */
   readonly expiresAt?: Date;
 }
 
 /**
- * Print a new pairing code, and end the current connection. The code goes to
+ * Print a new pairing code for the client with this `id`, and end its current
+ * connection. Other clients are not affected. The code goes to
  * a terminal or nowhere: it is not returned, and `not_a_terminal` is thrown
  * before anything changes when the output is a pipe or a file, as it is for
  * most agents. That guards against a careless program, not a hostile one: any
@@ -44,6 +49,7 @@ export interface PairingStatus {
  */
 export function pair(
   options: OperatorOptions,
+  client: string,
   terminal: Terminal = process.stdout,
 ): void {
   if (terminal.isTTY !== true) {
@@ -52,51 +58,65 @@ export function pair(
       'a pairing code is printed only to a terminal',
     );
   }
-  withStore(options, (store) => {
+  withStore(options, client, (store) => {
     const code = newPairingCode();
     const now = Date.now();
-    store.mint(hashPairingCode(code), now, now + PAIRING_TTL_MS);
+    store.mint(client, hashPairingCode(code), now, now + PAIRING_TTL_MS);
     terminal.write(`${code.slice(0, 5)}-${code.slice(5)}\n`);
   });
 }
 
 /**
- * End the connection, a sign-in in progress and an unused pairing code, from
+ * End a client's connection, sign-in in progress and unused pairing code, from
  * the next request on. Returns whether there was anything to end.
  */
-export function revoke(options: OperatorOptions): boolean {
-  return withStore(options, (store) => store.revoke());
+export function revoke(options: OperatorOptions, client: string): boolean {
+  return withStore(options, client, (store) => store.revoke(client));
 }
 
-export function status(options: OperatorOptions): PairingStatus {
-  return withStore(options, (store) => {
-    const row = store.read();
-    if (row === undefined) {
-      return { state: 'none' };
-    }
-    const connected = row.exchanged_at !== null;
-    const expiresAt = connected
-      ? (row.refresh_expires_at ?? 0)
-      : (row.code_expires_at ?? row.pairing_expires_at);
-    if (expiresAt <= Date.now()) {
-      return { state: 'none' };
-    }
-    return {
-      state: connected ? 'connected' : 'waiting',
-      pairedAt: new Date(row.created_at),
-      expiresAt: new Date(expiresAt),
-      ...(row.renewed_at === null
-        ? {}
-        : { renewedAt: new Date(row.renewed_at) }),
-    };
-  });
+/** Where each allowed client stands, in the order they are configured. */
+export function status(options: OperatorOptions): PairingStatus[] {
+  return withStore(options, undefined, (store) =>
+    options.clients.map(({ id }) => describe(id, store.row(id))),
+  );
+}
+
+function describe(client: string, row: PairingRow | undefined): PairingStatus {
+  if (row === undefined) {
+    return { client, state: 'none' };
+  }
+  const connected = row.exchanged_at !== null;
+  const expiresAt = connected
+    ? (row.refresh_expires_at ?? 0)
+    : (row.code_expires_at ?? row.pairing_expires_at);
+  if (expiresAt <= Date.now()) {
+    return { client, state: 'none' };
+  }
+  return {
+    client,
+    state: connected ? 'connected' : 'waiting',
+    pairedAt: new Date(row.created_at),
+    expiresAt: new Date(expiresAt),
+    ...(row.renewed_at === null ? {} : { renewedAt: new Date(row.renewed_at) }),
+  };
 }
 
 function withStore<T>(
   options: OperatorOptions,
+  client: string | undefined,
   body: (store: PairingStore) => T,
 ): T {
   addressesOf(options.endpoint);
+  checkClients(options.clients);
+  if (
+    client !== undefined &&
+    !options.clients.some(({ id }) => id === client)
+  ) {
+    throw new PairingError(
+      'invalid_option',
+      `no client ${client}: use one of ${options.clients.map(({ id }) => id).join(', ')}`,
+    );
+  }
   const store = new PairingStore(
     options.database,
     options.endpoint,

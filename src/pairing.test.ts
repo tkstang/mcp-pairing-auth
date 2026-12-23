@@ -10,6 +10,7 @@ import {
 } from '@modelcontextprotocol/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { chatgpt, claude } from './clients.js';
 import {
   at,
   CHALLENGE,
@@ -47,73 +48,128 @@ describe('sign-in', () => {
     await server.dispose();
   });
 
-  it('lets a standard MCP client discover, sign in and renew', async () => {
-    let stored: StoredOAuthTokens | undefined;
-    let identity: StoredOAuthClientInformation | undefined;
-    let sentTo: URL | undefined;
-    let verifier = '';
-    const provider: OAuthClientProvider = {
-      redirectUrl: REDIRECT_URI,
-      clientMetadataUrl: CLIENT_ID,
-      clientMetadata: {
-        client_name: 'ChatGPT',
-        redirect_uris: [REDIRECT_URI],
-        token_endpoint_auth_method: 'none',
-      },
-      state: () => 'sdk-state',
-      clientInformation: () => identity,
-      saveClientInformation: (information) => {
-        identity = information;
-      },
-      tokens: () => stored,
-      saveTokens: (tokens) => {
-        stored = tokens;
-      },
-      redirectToAuthorization: (url) => {
-        sentTo = url;
-      },
-      saveCodeVerifier: (value) => {
-        verifier = value;
-      },
-      codeVerifier: () => verifier,
+  it.each([chatgpt, claude])(
+    'lets a standard MCP client sign in as $name and renew',
+    async (app) => {
+      const [redirectUri] = app.redirectUris;
+      let stored: StoredOAuthTokens | undefined;
+      let identity: StoredOAuthClientInformation | undefined;
+      let sentTo: URL | undefined;
+      let verifier = '';
+      const provider: OAuthClientProvider = {
+        redirectUrl: redirectUri,
+        clientMetadataUrl: app.clientId,
+        clientMetadata: {
+          client_name: app.name,
+          redirect_uris: [redirectUri],
+          token_endpoint_auth_method: 'none',
+        },
+        state: () => 'sdk-state',
+        clientInformation: () => identity,
+        saveClientInformation: (information) => {
+          identity = information;
+        },
+        tokens: () => stored,
+        saveTokens: (tokens) => {
+          stored = tokens;
+        },
+        redirectToAuthorization: (url) => {
+          sentTo = url;
+        },
+        saveCodeVerifier: (value) => {
+          verifier = value;
+        },
+        codeVerifier: () => verifier,
+      };
+      const options = { serverUrl: ENDPOINT, fetchFn: server.fetch };
+      expect(await auth(provider, options)).toBe('REDIRECT');
+
+      // The page, as the browser would load and submit it.
+      const page = await server.fetch(sentTo ?? '');
+      expect(page.status).toBe(200);
+      const html = await page.text();
+      expect(html).toContain(`action="${ISSUER}/authorize"`);
+      expect(html).toContain(`<strong>${app.name}</strong>`);
+      expect(html).toContain(`notes oauth pair ${app.id}</code>`);
+      expect(page.headers.get('content-security-policy')).toContain(
+        `form-action 'self' ${new URL(redirectUri).origin};`,
+      );
+      const fields = new URLSearchParams(
+        [...html.matchAll(/type="hidden" name="(\w+)" value="([^"]*)"/g)].map(
+          ([, name, value]): [string, string] => [name ?? '', value ?? ''],
+        ),
+      );
+      fields.set('pairing_code', server.pair(app.id));
+      // A page with no referrer posts its form with the origin `null`.
+      const approved = await server.fetch(`${ISSUER}/authorize`, {
+        method: 'POST',
+        headers: { origin: 'null' },
+        body: fields,
+      });
+      expect(approved.status).toBe(303);
+      const back = new URL(approved.headers.get('location') ?? '');
+      expect(`${back.origin}${back.pathname}`).toBe(redirectUri);
+      expect(back.searchParams.get('state')).toBe('sdk-state');
+      expect(
+        await auth(provider, {
+          ...options,
+          authorizationCode: back.searchParams.get('code') ?? '',
+          iss: back.searchParams.get('iss') ?? '',
+        }),
+      ).toBe('AUTHORIZED');
+      const first = stored?.access_token ?? '';
+      expect(server.pairing.authenticate(`Bearer ${first}`)?.client).toBe(
+        app.id,
+      );
+
+      expect(await auth(provider, options)).toBe('AUTHORIZED');
+      expect(stored?.access_token).not.toBe(first);
+      expect(await server.call(stored?.access_token ?? '')).toBe(200);
+    },
+  );
+
+  it('keeps two clients apart', async () => {
+    const asClaude = {
+      client_id: claude.clientId,
+      redirect_uri: claude.redirectUris[0],
     };
-    const options = { serverUrl: ENDPOINT, fetchFn: server.fetch };
-    expect(await auth(provider, options)).toBe('REDIRECT');
-
-    // The page, as the browser would load and submit it.
-    const page = await server.fetch(sentTo ?? '');
-    expect(page.status).toBe(200);
-    const html = await page.text();
-    expect(html).toContain(`action="${ISSUER}/authorize"`);
-    const fields = new URLSearchParams(
-      [...html.matchAll(/type="hidden" name="(\w+)" value="([^"]*)"/g)].map(
-        ([, name, value]): [string, string] => [name ?? '', value ?? ''],
-      ),
+    // A code minted for one is no use to the other, and is not spent by it.
+    const pairingCode = server.pair();
+    expect((await server.submit(pairingCode, asClaude)).status).toBe(400);
+    const code = await server.approve(pairingCode);
+    expect(await refusal(await server.exchange(code, asClaude))).toBe(
+      'invalid_grant',
     );
-    fields.set('pairing_code', server.pair());
-    // A page with no referrer posts its form with the origin `null`.
-    const approved = await server.fetch(`${ISSUER}/authorize`, {
-      method: 'POST',
-      headers: { origin: 'null' },
-      body: fields,
-    });
-    expect(approved.status).toBe(303);
-    const back = new URL(approved.headers.get('location') ?? '');
-    expect(`${back.origin}${back.pathname}`).toBe(REDIRECT_URI);
-    expect(back.searchParams.get('state')).toBe('sdk-state');
+    const first = await tokensOf(await server.exchange(code));
+    const second = await server.connect(claude);
+    expect(await server.call(first.access_token)).toBe(200);
     expect(
-      await auth(provider, {
-        ...options,
-        authorizationCode: back.searchParams.get('code') ?? '',
-        iss: back.searchParams.get('iss') ?? '',
-      }),
-    ).toBe('AUTHORIZED');
-    const first = stored?.access_token ?? '';
-    expect(await server.call(first)).toBe(200);
+      await refusal(await server.renew(first.refresh_token, asClaude)),
+    ).toBe('invalid_grant');
+    await tokensOf(await server.renew(first.refresh_token));
 
-    expect(await auth(provider, options)).toBe('AUTHORIZED');
-    expect(stored?.access_token).not.toBe(first);
-    expect(await server.call(stored?.access_token ?? '')).toBe(200);
+    // Neither redirect address serves for the other.
+    const crossed = await server.fetch(
+      `${ISSUER}/authorize?${signInParams({ client_id: claude.clientId }).toString()}`,
+    );
+    expect(crossed.status).toBe(400);
+    expect(crossed.headers.get('location')).toBeNull();
+
+    expect(revoke(server.operator, 'chatgpt')).toBe(true);
+    expect(await server.call(first.access_token)).toBe(401);
+    expect(await server.call(second.access_token)).toBe(200);
+  });
+
+  it('ends the connection of a client that is no longer allowed, for good', async () => {
+    const first = await server.connect(chatgpt);
+    const second = await server.connect(claude);
+    await server.stop();
+    await server.start(ENDPOINT, [claude]);
+    expect(await server.call(first.access_token)).toBe(401);
+    expect(await server.call(second.access_token)).toBe(200);
+    await server.stop();
+    await server.start();
+    expect(await server.call(first.access_token)).toBe(401);
   });
 
   it('publishes metadata built from the endpoint, whatever the request says', async () => {
@@ -353,20 +409,20 @@ describe('sign-in', () => {
 
   it('cuts the client off at once on revoke, and voids a sign-in in progress', async () => {
     const tokens = await server.connect();
-    expect(revoke(server.operator)).toBe(true);
+    expect(revoke(server.operator, 'chatgpt')).toBe(true);
     expect(await server.call(tokens.access_token)).toBe(401);
     expect(await refusal(await server.renew(tokens.refresh_token))).toBe(
       'invalid_grant',
     );
 
     const code = await server.approve(server.pair());
-    revoke(server.operator);
+    revoke(server.operator, 'chatgpt');
     expect(await refusal(await server.exchange(code))).toBe('invalid_grant');
 
     const unused = server.pair();
-    revoke(server.operator);
+    revoke(server.operator, 'chatgpt');
     expect((await server.submit(unused)).status).toBe(400);
-    expect(revoke(server.operator)).toBe(false);
+    expect(revoke(server.operator, 'chatgpt')).toBe(false);
   });
 
   it('ends the previous connection when a new code is minted, for good', async () => {
@@ -402,7 +458,7 @@ describe('sign-in', () => {
     expect(server.pairing.isActive(grantId)).toBe(false);
     const second = callerOf((await server.connect()).access_token);
     expect(second?.grantId).not.toBe(grantId);
-    revoke(server.operator);
+    revoke(server.operator, 'chatgpt');
     expect(server.pairing.isActive(second?.grantId ?? '')).toBe(false);
   });
 
@@ -467,13 +523,20 @@ describe('sign-in', () => {
       `Bearer ${second.access_token}`,
     )?.grantId;
     await server.renew(first.refresh_token);
+    const client = 'chatgpt';
     expect(server.events).toEqual([
-      { route: 'authorize', status: 200, outcome: 'ok' },
-      { route: 'authorize', status: 400, outcome: 'pairing_refused' },
-      { route: 'authorize', status: 303, outcome: 'ok', grantId },
-      { route: 'token', status: 200, outcome: 'ok', grantId },
-      { route: 'token', status: 200, outcome: 'ok', grantId },
-      { route: 'token', status: 400, outcome: 'refresh_reused', grantId },
+      { route: 'authorize', status: 200, outcome: 'ok', client },
+      { route: 'authorize', status: 400, outcome: 'pairing_refused', client },
+      { route: 'authorize', status: 303, outcome: 'ok', client, grantId },
+      { route: 'token', status: 200, outcome: 'ok', client, grantId },
+      { route: 'token', status: 200, outcome: 'ok', client, grantId },
+      {
+        route: 'token',
+        status: 400,
+        outcome: 'refresh_reused',
+        client,
+        grantId,
+      },
     ]);
     const text = JSON.stringify(server.events);
     for (const secret of [
@@ -663,6 +726,28 @@ describe('options', () => {
           name: 'Notes',
           pairCommand: 'notes oauth pair',
           database: '/nonexistent/pairing.sqlite',
+          clients: [chatgpt],
+        }),
+      ).toThrowError(expect.objectContaining({ code: 'invalid_option' }));
+    }
+  });
+
+  it('refuses a client list that is empty, ambiguous or sends people to an unsafe address', () => {
+    for (const clients of [
+      [],
+      [chatgpt, chatgpt],
+      [chatgpt, { ...chatgpt, id: 'other' }],
+      [{ ...chatgpt, id: 'Chat GPT' }],
+      [{ ...chatgpt, redirectUris: ['http://chatgpt.com/callback'] as const }],
+      [{ ...chatgpt, redirectUris: ['app://callback'] as const }],
+    ]) {
+      expect(() =>
+        openPairing({
+          endpoint: ENDPOINT,
+          name: 'Notes',
+          pairCommand: 'notes oauth pair',
+          database: '/nonexistent/pairing.sqlite',
+          clients,
         }),
       ).toThrowError(expect.objectContaining({ code: 'invalid_option' }));
     }

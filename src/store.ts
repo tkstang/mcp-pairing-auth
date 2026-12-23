@@ -10,14 +10,14 @@ const SCHEMA_VERSION = 1;
 const APPLICATION_ID = 0x4d504131;
 
 /**
- * One connection at a time: `pairing` has at most one row, from the minting of
- * a pairing code to the end of the connection it led to. Deleting the row
- * deletes its tokens, so nothing outlives it. Only hashes are stored. Times
- * are milliseconds since the epoch.
+ * One connection per client: `pairing` has at most one row for each, from the
+ * minting of a pairing code to the end of the connection it led to. Deleting
+ * the row deletes its tokens, so nothing outlives it. Only hashes are stored.
+ * Times are milliseconds since the epoch.
  */
 const SCHEMA = `
 CREATE TABLE pairing (
-  only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+  client TEXT PRIMARY KEY,
   -- New for each pairing code, and the same through every renewal.
   grant_id TEXT NOT NULL UNIQUE,
   endpoint TEXT NOT NULL,
@@ -64,7 +64,8 @@ export type Exchange =
 
 const INVALID: Exchange = { result: 'invalid' };
 
-interface PairingRow {
+export interface PairingRow {
+  client: string;
   grant_id: string;
   created_at: number;
   pairing_hash: string | null;
@@ -97,21 +98,35 @@ export class PairingStore {
     this.#endpoint = endpoint;
   }
 
-  /** Forget a connection made for another endpoint. The server calls it on start. */
-  dropOtherEndpoints(): void {
+  /**
+   * Forget connections made for another endpoint, or for a client that is no
+   * longer allowed. The server calls it on start.
+   */
+  dropAllBut(clients: readonly string[]): void {
     this.#write(() => {
-      this.#run('DELETE FROM pairing WHERE endpoint <> ?', this.#endpoint);
+      this.#run(
+        `DELETE FROM pairing WHERE endpoint <> ?
+           OR client NOT IN (SELECT value FROM json_each(?))`,
+        this.#endpoint,
+        JSON.stringify(clients),
+      );
     });
   }
 
-  /** Record a new pairing code. Whatever was connected ends here. */
-  mint(pairingHash: string, now: number, expiresAt: number): void {
+  /** Record a new pairing code. The client's current connection ends here. */
+  mint(
+    client: string,
+    pairingHash: string,
+    now: number,
+    expiresAt: number,
+  ): void {
     this.#write(() => {
-      this.#run('DELETE FROM pairing');
+      this.#run('DELETE FROM pairing WHERE client = ?', client);
       this.#run(
-        `INSERT INTO pairing (only_row, grant_id, endpoint, created_at,
+        `INSERT INTO pairing (client, grant_id, endpoint, created_at,
            pairing_hash, pairing_expires_at)
-         VALUES (1, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        client,
         randomUUID(),
         this.#endpoint,
         now,
@@ -121,8 +136,12 @@ export class PairingStore {
     });
   }
 
-  /** Use up a pairing code for an authorization code. The grant ID, or null. */
+  /**
+   * Use up a client's pairing code for an authorization code. The grant ID, or
+   * null. A code minted for another client is not this one's.
+   */
   redeem(
+    client: string,
     pairingHash: string,
     code: {
       readonly hash: string;
@@ -132,7 +151,7 @@ export class PairingStore {
     now: number,
   ): string | null {
     return this.#write(() => {
-      const row = this.#row();
+      const row = this.row(client);
       if (
         row === undefined ||
         row.pairing_hash === null ||
@@ -143,10 +162,12 @@ export class PairingStore {
       }
       this.#run(
         `UPDATE pairing SET pairing_hash = NULL, code_hash = ?,
-           code_challenge = ?, code_expires_at = ?`,
+           code_challenge = ?, code_expires_at = ?
+         WHERE client = ?`,
         code.hash,
         code.challenge,
         code.expiresAt,
+        client,
       );
       return row.grant_id;
     });
@@ -159,13 +180,14 @@ export class PairingStore {
    * prove who holds it.
    */
   exchange(
+    client: string,
     codeHash: string,
     challenge: string,
     pair: TokenPair,
     now: number,
   ): Exchange {
     return this.#write(() => {
-      const row = this.#row();
+      const row = this.row(client);
       if (row === undefined || row.code_hash !== codeHash) {
         return INVALID;
       }
@@ -181,7 +203,11 @@ export class PairingStore {
         this.#end(row.grant_id);
         return INVALID;
       }
-      this.#run('UPDATE pairing SET exchanged_at = ?', now);
+      this.#run(
+        'UPDATE pairing SET exchanged_at = ? WHERE client = ?',
+        now,
+        client,
+      );
       this.#insert(row.grant_id, pair);
       return { result: 'ok', grantId: row.grant_id };
     });
@@ -192,14 +218,20 @@ export class PairingStore {
    * connection it belongs to, until its own expiry; after that it is just
    * expired.
    */
-  renew(refreshHash: string, pair: TokenPair, now: number): Exchange {
+  renew(
+    client: string,
+    refreshHash: string,
+    pair: TokenPair,
+    now: number,
+  ): Exchange {
     return this.#write(() => {
       const token = this.#get<{ grant_id: string; used_at: number | null }>(
         `SELECT t.grant_id, t.used_at FROM tokens t JOIN pairing p USING (grant_id)
          WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.expires_at > ?
-           AND p.endpoint = ?`,
+           AND p.client = ? AND p.endpoint = ?`,
         refreshHash,
         now,
+        client,
         this.#endpoint,
       );
       if (token === undefined) {
@@ -215,40 +247,47 @@ export class PairingStore {
         now,
         refreshHash,
       );
-      this.#run('UPDATE pairing SET renewed_at = ?', now);
+      this.#run(
+        'UPDATE pairing SET renewed_at = ? WHERE client = ?',
+        now,
+        client,
+      );
       this.#insert(token.grant_id, pair);
       return { result: 'ok', grantId: token.grant_id };
     });
   }
 
-  /** The connection an unexpired access token belongs to, or null. */
-  accepts(accessHash: string, now: number): string | null {
-    return (
-      this.#get<{ grant_id: string }>(
-        `SELECT grant_id FROM tokens t JOIN pairing p USING (grant_id)
+  /** The connection an unexpired access token belongs to. */
+  accepts(
+    accessHash: string,
+    now: number,
+  ): { client: string; grant_id: string } | undefined {
+    return this.#get<{ client: string; grant_id: string }>(
+      `SELECT p.client, p.grant_id FROM tokens t JOIN pairing p USING (grant_id)
          WHERE t.token_hash = ? AND t.kind = 'access' AND t.expires_at > ?
            AND p.endpoint = ?`,
-        accessHash,
-        now,
-        this.#endpoint,
-      )?.grant_id ?? null
+      accessHash,
+      now,
+      this.#endpoint,
     );
   }
 
-  /** Whether this is the connection, and ChatGPT can still renew it. */
+  /** Whether this connection stands and can still be renewed. */
   isActive(grantId: string, now: number): boolean {
-    const row = this.#row();
-    return row?.grant_id === grantId && (row.refresh_expires_at ?? 0) > now;
+    const row = this.#rowWhere('grant_id', grantId);
+    return (row?.refresh_expires_at ?? 0) > now;
   }
 
-  /** End everything: the pairing code, a sign-in in progress, the connection. */
-  revoke(): boolean {
-    return this.#write(() => this.#run('DELETE FROM pairing') > 0);
+  /** End a client's pairing code, sign-in in progress and connection. */
+  revoke(client: string): boolean {
+    return this.#write(
+      () => this.#run('DELETE FROM pairing WHERE client = ?', client) > 0,
+    );
   }
 
-  /** The current row, as `status` reports it. */
-  read(): PairingRow | undefined {
-    return this.#row();
+  /** A client's pairing code or connection. */
+  row(client: string): PairingRow | undefined {
+    return this.#rowWhere('client', client);
   }
 
   close(): void {
@@ -257,7 +296,10 @@ export class PairingStore {
     }
   }
 
-  #row(): PairingRow | undefined {
+  #rowWhere(
+    column: 'client' | 'grant_id',
+    value: string,
+  ): PairingRow | undefined {
     return this.#get<PairingRow>(
       `SELECT p.*, (
          SELECT max(expires_at) FROM tokens t
@@ -265,7 +307,8 @@ export class PairingStore {
            -- A used one can expire later, if the clock was set back since.
            AND t.used_at IS NULL
        ) AS refresh_expires_at
-       FROM pairing p WHERE p.endpoint = ?`,
+       FROM pairing p WHERE p.${column} = ? AND p.endpoint = ?`,
+      value,
       this.#endpoint,
     );
   }

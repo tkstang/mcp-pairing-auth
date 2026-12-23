@@ -1,22 +1,46 @@
 # mcp-pairing-auth
 
-Lets ChatGPT sign in to an MCP server that has one owner, approved by a short
-code the owner types.
+Lets apps such as ChatGPT and Claude sign in to an MCP server that has one
+owner, approved by a short code the owner types.
 
-ChatGPT connects to a custom MCP server with OAuth and offers no place for a
-fixed token. This package is the OAuth server it needs, small enough to live
-inside your MCP server: no accounts, no login page and no identity provider.
-Clients that can send a header, such as Claude, keep using the token you give
-them.
+Some apps connect to an MCP server only with OAuth. ChatGPT, for one, has no
+place for a fixed token. This package is the OAuth server they need, small enough
+to live inside your MCP server: no accounts, no login page and no identity
+provider. Clients that can send a header can keep using a token you give them.
 
-1. You add your server in ChatGPT. ChatGPT opens a page on your server.
+1. You add your server in the app. The app opens a page on your server.
 2. You run your server's `pair` command in a terminal, and it prints a code.
-3. You type the code into the page. ChatGPT is connected and renews its own
+3. You type the code into the page. The app is connected and renews its own
    access from then on.
 
-**Use it when** you are the only owner and want ChatGPT to act as one client.
-**Do not use it** for several users, or for OAuth clients other than ChatGPT:
-its client ID and redirect address are fixed in the code.
+**Use it when** you are the only owner and can name the apps you want to connect.
+**Do not use it** for several users, or when any app at all should be able to ask.
+
+## Which apps
+
+You list the apps that may ask. Each has its own code, its own connection and its
+own name in your server.
+
+| App                                   | Use                  | Tried with the real app                                                                                         |
+| ------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------- |
+| ChatGPT                               | The `chatgpt` preset | Not with this package. The code it was taken from has been, on the web and in a voice session, in December 2026 |
+| Claude on the web, desktop and mobile | The `claude` preset  | No. It uses the identity Claude publishes                                                                       |
+| Another app                           | Your own entry       | No                                                                                                              |
+
+An entry of your own needs an OAuth client ID that stays the same and exact
+redirect addresses, either published by the app or entered in its settings:
+
+```ts
+const myApp = {
+  id: 'my-app',
+  name: 'My App',
+  clientId: 'https://app.example/oauth/client.json',
+  redirectUris: ['https://app.example/oauth/callback'],
+};
+```
+
+An app that can only register itself (dynamic client registration), or that comes
+back to a different port each time, as Claude Code does, will not work.
 
 ## Install
 
@@ -32,12 +56,14 @@ which prints an experimental warning on some Node 24 releases.
 
 ```ts
 import { createServer } from 'node:http';
-import { openPairing } from '@tkstang/mcp-pairing-auth';
+import { chatgpt, claude, openPairing } from '@tkstang/mcp-pairing-auth';
 
 const pairing = openPairing({
-  // The public URL of your MCP endpoint, exactly as you give it to ChatGPT.
+  // The public URL of your MCP endpoint, exactly as you give it to an app.
   endpoint: 'https://mcp.example.com/notes/mcp',
+  clients: [chatgpt, claude],
   name: 'Notes',
+  // The page adds the app's id: `notes oauth pair chatgpt`.
   pairCommand: 'notes oauth pair',
   // Its own file, by absolute path, in a directory only you can write.
   database: '/Users/me/.notes/pairing.sqlite',
@@ -54,7 +80,7 @@ createServer((req, res) => {
     res.writeHead(404).end();
     return;
   }
-  // Your own token first, then ChatGPT's.
+  // Your own token first, then a signed-in app's.
   const caller =
     ownToken(req.headers.authorization) ??
     pairing.authenticate(req.headers.authorization);
@@ -101,15 +127,15 @@ app.addHook('onRequest', async (request, reply) => {
 ## Add the commands
 
 Run these on the server's machine, as the user the server runs as, with the
-same `endpoint` and `database`. The server can keep running.
+same `endpoint`, `database` and `clients`. The server can keep running.
 
 ```ts
 import { pair, revoke, status } from '@tkstang/mcp-pairing-auth';
 
-const options = { endpoint, database };
-pair(options); // prints a code, and ends the current connection
-revoke(options); // ends the connection from the next request
-status(options); // { state: 'none' | 'waiting' | 'connected', ... }
+const options = { endpoint, database, clients: [chatgpt, claude] };
+pair(options, 'chatgpt'); // prints a code, and ends ChatGPT's current connection
+revoke(options, 'chatgpt'); // ends its connection from the next request
+status(options); // [{ client, state: 'none' | 'waiting' | 'connected', ... }]
 ```
 
 `pair` prints to a terminal or fails with `not_a_terminal`, so an agent whose
@@ -121,7 +147,7 @@ as that user.
 
 ## Make it reachable
 
-ChatGPT calls from OpenAI's servers, so your endpoint needs a public HTTPS
+Hosted apps call from their vendor's servers, so your endpoint needs a public HTTPS
 address. The package answers fixed paths on your listener. For an endpoint of
 `https://mcp.example.com/notes/mcp`, your proxy maps:
 
@@ -135,8 +161,8 @@ address. The package answers fixed paths on your listener. For an endpoint of
 With an endpoint of `https://mcp.example.com/mcp` the two columns are the same
 and nothing needs mapping.
 
-Then, in ChatGPT on the web, add a custom MCP server with your endpoint, choose
-**OAuth** and leave the client ID and secret empty.
+Then add your endpoint in the app as a custom MCP server. In ChatGPT on the web,
+choose **OAuth** and leave the client ID and secret empty.
 
 ## Reference
 
@@ -149,14 +175,14 @@ Opens the database and returns a `Pairing`. It throws a `PairingError` with a
 | ----------------------------- | ------------------------------------------------------------------------------------------ |
 | `serves(url)`                 | Whether a request's path is a sign-in route                                                |
 | `handle(req, res)`            | Answers it. Always answers, never rejects                                                  |
-| `authenticate(authorization)` | `{ client: 'chatgpt', grantId }`, or null                                                  |
+| `authenticate(authorization)` | `{ client, grantId }`, or null. `client` is the app's `id`                                 |
 | `isActive(grantId)`           | Whether that connection still stands. Check it again before work that outlives the request |
-| `challenge`                   | The `WWW-Authenticate` value for your 401. ChatGPT finds the sign-in through it            |
+| `challenge`                   | The `WWW-Authenticate` value for your 401. Apps find the sign-in through it                |
 | `stop()`                      | Refuses new sign-ins, and resolves when none can use the database                          |
 | `close()`                     | Closes the database. Call it after `stop` and your last `isActive`                         |
 
 `grantId` is new for each pairing and stays the same through renewals. `onEvent`
-gets the route, the status, the outcome and the `grantId`, never a code or a
+gets the route, the status, the outcome, the `client` and the `grantId`, never a code or a
 token. An error it throws is ignored.
 
 ### Lifetimes
@@ -180,7 +206,7 @@ stolen token, so it ends the connection.
 - The database holds only SHA-256 hashes of codes and tokens. It must be a
   regular file of your user's at mode 0600, in a directory no one else can
   write.
-- Every address sent to ChatGPT comes from `endpoint`, never from a request's
+- Every address sent to an app comes from `endpoint`, never from a request's
   `Host` or forwarding headers. The server never fetches a URL a client names.
 - Leave the database out of backups, since pairing again replaces it. If you
   restore an old copy, run `revoke` before the server starts: it could hold a
@@ -188,8 +214,9 @@ stolen token, so it ends the connection.
 - Keep credentials out of your proxy's and framework's logs: `Authorization`
   headers on every route, and on the sign-in routes the request and response
   bodies, query strings and redirect addresses.
-- Your server decides what `chatgpt` may do. Anyone who controls your ChatGPT
-  account has the same access.
+- Your server decides what each app may do. Anyone who controls your account in
+  that app has the same access.
+- Taking an app out of `clients` ends its connection when the server restarts.
 - Wrong codes are not counted. A code is 50 random bits and lasts 10 minutes, so
   guessing is impractical. Limit request rates at your proxy if load concerns
   you.

@@ -5,12 +5,13 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { openPairing, pair, status } from '@tkstang/mcp-pairing-auth';
+import { chatgpt, openPairing, pair, status } from '@tkstang/mcp-pairing-auth';
 
 const directory = realpathSync(mkdtempSync(join(tmpdir(), 'pairing-smoke-')));
 const options = {
   endpoint: 'https://mcp.example/mcp',
   database: join(directory, 'pairing.sqlite'),
+  clients: [chatgpt],
 };
 const pairing = openPairing({
   ...options,
@@ -31,14 +32,14 @@ try {
   );
   assert.equal(response.status, 200);
   let printed = '';
-  pair(options, {
+  pair(options, 'chatgpt', {
     isTTY: true,
     write: (text) => {
       printed += text;
     },
   });
   assert.match(printed, /^\w{5}-\w{5}\n$/);
-  assert.equal(status(options).state, 'waiting');
+  assert.equal(status(options)[0]?.state, 'waiting');
 } finally {
   await pairing.stop();
   server.close();

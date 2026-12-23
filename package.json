@@ -1,7 +1,7 @@
 {
   "name": "@tkstang/mcp-pairing-auth",
   "version": "0.1.0",
-  "description": "Pairing-code OAuth sign-in for a single-owner MCP server, so ChatGPT can connect without accounts or a secret URL.",
+  "description": "Pairing-code OAuth sign-in for a single-owner MCP server, so apps like ChatGPT and Claude can connect without accounts or a secret URL.",
   "keywords": [
     "chatgpt",
     "mcp",

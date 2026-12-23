@@ -1,3 +1,4 @@
+export { chatgpt, claude, type PairingClient } from './clients.js';
 export { PairingError, type PairingErrorCode } from './errors.js';
 export {
   pair,

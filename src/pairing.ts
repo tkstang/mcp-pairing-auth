@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import { CHATGPT_CLIENT_ID, CHATGPT_REDIRECT_URI } from './chatgpt.js';
+import { checkClients, type PairingClient } from './clients.js';
 import { addressesOf, type Addresses } from './endpoint.js';
 import { PairingError } from './errors.js';
 import { NO_STORE, readBody, sendJson } from './http.js';
@@ -47,8 +47,10 @@ const METHODS: Readonly<Record<Route, readonly string[]>> = {
 };
 
 export interface PairingOptions extends PageOptions {
-  /** The public URL of the MCP endpoint, exactly as ChatGPT is given it. */
+  /** The public URL of the MCP endpoint, exactly as clients are given it. */
   readonly endpoint: string;
+  /** The apps that may ask to sign in, such as `chatgpt`. Each is paired alone. */
+  readonly clients: readonly PairingClient[];
   /**
    * The absolute path of this package's own SQLite file. Created if missing, in
    * an existing directory.
@@ -65,6 +67,8 @@ export interface PairingEvent {
   readonly outcome: string;
   /** The HTTP status answered; absent for `mcp`, which the server answers. */
   readonly status?: number;
+  /** The `id` of the client that asked, when it is one of yours. */
+  readonly client?: string;
   /** The connection concerned, once it is known. */
   readonly grantId?: string;
   /** With the outcome `internal_error`: what failed, such as the database. */
@@ -73,7 +77,8 @@ export interface PairingEvent {
 
 /** Who a valid access token belongs to. */
 export interface PairedCaller {
-  readonly client: 'chatgpt';
+  /** The client's `id`. */
+  readonly client: string;
   /** The connection: new for each pairing, the same through every renewal. */
   readonly grantId: string;
 }
@@ -81,6 +86,7 @@ export interface PairedCaller {
 /** The parts of an event that a handler fills in. */
 interface Outcome {
   outcome: string;
+  client?: string;
   grantId?: string;
   error?: unknown;
 }
@@ -91,8 +97,10 @@ interface Exchanged {
   readonly record: Outcome;
 }
 
-/** A sign-in request whose client and redirect are ChatGPT's. */
+/** A sign-in request from an allowed client, to one of its own addresses. */
 interface SignIn {
+  readonly client: PairingClient;
+  readonly redirectUri: string;
   readonly state: string | undefined;
   readonly challenge: string;
 }
@@ -102,15 +110,15 @@ type ParsedSignIn =
   | {
       readonly ok: false;
       readonly error: string;
-      /** False when the client or redirect is not ChatGPT's. */
-      readonly redirect: boolean;
+      /** Undefined when the client or redirect is not an allowed one. */
+      readonly redirectUri: string | undefined;
       readonly state: string | undefined;
     };
 
 /**
- * An OAuth 2.1 authorization server with one public client, ChatGPT, and S256
- * PKCE, where the owner approves by typing a pairing code minted on the
- * server's machine. It answers its own routes and checks access tokens; the
+ * An OAuth 2.1 authorization server for the public clients its owner names,
+ * with S256 PKCE, where the owner approves each by typing a pairing code minted
+ * on the server's machine. It answers its own routes and checks access tokens; the
  * server it is part of keeps everything else.
  */
 export class Pairing {
@@ -131,6 +139,7 @@ export class Pairing {
         'name and pairCommand must not be empty',
       );
     }
+    checkClients(options.clients);
     this.#options = options;
     this.#addresses = addressesOf(options.endpoint);
     this.challenge = `Bearer resource_metadata="${this.#addresses.resourceMetadata}"`;
@@ -140,7 +149,7 @@ export class Pairing {
       BUSY_TIMEOUT_MS,
     );
     try {
-      this.#store.dropOtherEndpoints();
+      this.#store.dropAllBut(options.clients.map(({ id }) => id));
     } catch (cause) {
       this.#store.close();
       throw new PairingError(
@@ -188,10 +197,12 @@ export class Pairing {
     if (token === undefined) {
       return null;
     }
-    const grantId = this.#read(() =>
+    const found = this.#read(() =>
       this.#store.accepts(hashSecret(token), Date.now()),
     );
-    return grantId === null ? null : { client: 'chatgpt', grantId };
+    return found == null
+      ? null
+      : { client: found.client, grantId: found.grant_id };
   }
 
   /**
@@ -255,6 +266,7 @@ export class Pairing {
     } else if (req.method === 'GET') {
       const parsed = this.#parseSignIn(
         new URLSearchParams((req.url ?? '').split('?').slice(1).join('?')),
+        record,
       );
       if (parsed.ok) {
         this.#form(exchange, 200, parsed.signIn);
@@ -329,23 +341,33 @@ export class Pairing {
     }
   }
 
-  #parseSignIn(params: URLSearchParams): ParsedSignIn {
+  #parseSignIn(params: URLSearchParams, record: Outcome): ParsedSignIn {
     const state = params.get('state') ?? undefined;
-    const refuse = (error: string, redirect = true): ParsedSignIn => ({
-      ok: false,
-      error,
-      redirect,
-      state,
-    });
-    if (params.get('client_id') !== CHATGPT_CLIENT_ID) {
-      return refuse('invalid_client', false);
+    const client = this.#clientOf(params);
+    if (client !== undefined) {
+      record.client = client.id;
     }
+    const redirectUri = client?.redirectUris.find(
+      (uri) => uri === params.get('redirect_uri'),
+    );
     if (
-      params.get('redirect_uri') !== CHATGPT_REDIRECT_URI ||
+      client === undefined ||
+      redirectUri === undefined ||
       hasRepeats(params)
     ) {
-      return refuse('invalid_request', false);
+      return {
+        ok: false,
+        error: client === undefined ? 'invalid_client' : 'invalid_request',
+        redirectUri: undefined,
+        state,
+      };
     }
+    const refuse = (error: string): ParsedSignIn => ({
+      ok: false,
+      error,
+      redirectUri,
+      state,
+    });
     if (params.get('response_type') !== 'code') {
       return refuse('unsupported_response_type');
     }
@@ -359,7 +381,12 @@ export class Pairing {
     if (params.get('resource') !== this.#addresses.resource) {
       return refuse('invalid_target');
     }
-    return { ok: true, signIn: { state, challenge } };
+    return { ok: true, signIn: { client, redirectUri, state, challenge } };
+  }
+
+  #clientOf(params: URLSearchParams): PairingClient | undefined {
+    const clientId = params.get('client_id');
+    return this.#options.clients.find((client) => client.clientId === clientId);
   }
 
   #refuseSignIn(
@@ -367,21 +394,24 @@ export class Pairing {
     refused: Extract<ParsedSignIn, { ok: false }>,
   ): void {
     exchange.record.outcome = refused.error;
-    if (refused.redirect) {
-      this.#redirect(exchange, { error: refused.error, state: refused.state });
+    if (refused.redirectUri !== undefined) {
+      this.#redirect(exchange, refused.redirectUri, {
+        error: refused.error,
+        state: refused.state,
+      });
     } else {
       sendPage(
         exchange.res,
         400,
         this.#options.name,
-        '<p>This sign-in request is not one this server accepts. Start again from ChatGPT.</p>',
+        '<p>This sign-in request is not one this server accepts. Start again from the app.</p>',
       );
     }
   }
 
-  /** The submitted page: a right pairing code sends ChatGPT its authorization code. */
+  /** The submitted page: a right pairing code sends the client its authorization code. */
   #approve(exchange: Exchanged, params: URLSearchParams): void {
-    const parsed = this.#parseSignIn(params);
+    const parsed = this.#parseSignIn(params, exchange.record);
     if (!parsed.ok) {
       this.#refuseSignIn(exchange, parsed);
       return;
@@ -390,6 +420,7 @@ export class Pairing {
     const now = Date.now();
     const code = newToken();
     const grantId = this.#store.redeem(
+      signIn.client.id,
       hashPairingCode(params.get('pairing_code') ?? ''),
       {
         hash: hashSecret(code),
@@ -409,7 +440,10 @@ export class Pairing {
       return;
     }
     exchange.record.grantId = grantId;
-    this.#redirect(exchange, { code, state: signIn.state });
+    this.#redirect(exchange, signIn.redirectUri, {
+      code,
+      state: signIn.state,
+    });
   }
 
   #token(exchange: Exchanged, params: URLSearchParams): void {
@@ -418,15 +452,19 @@ export class Pairing {
       record.outcome = outcome;
       sendJson(res, 400, { error });
     };
-    const absentOr = (name: string, value: string): boolean =>
-      !params.has(name) || params.get(name) === value;
+    const absentOr = (name: string, values: readonly string[]): boolean =>
+      !params.has(name) || values.includes(params.get(name) ?? '');
     if (hasRepeats(params)) {
       refuse('invalid_request');
       return;
     }
+    const client = this.#clientOf(params);
+    if (client !== undefined) {
+      record.client = client.id;
+    }
     // A public client: any client authentication is one not offered.
     if (
-      params.get('client_id') !== CHATGPT_CLIENT_ID ||
+      client === undefined ||
       req.headers.authorization !== undefined ||
       params.has('client_secret') ||
       params.has('client_assertion')
@@ -434,7 +472,7 @@ export class Pairing {
       refuse('invalid_client');
       return;
     }
-    if (!absentOr('resource', this.#addresses.resource)) {
+    if (!absentOr('resource', [this.#addresses.resource])) {
       refuse('invalid_target');
       return;
     }
@@ -447,7 +485,7 @@ export class Pairing {
     if (
       grantType === 'authorization_code' &&
       (!PKCE_VERIFIER.test(verifier) ||
-        !absentOr('redirect_uri', CHATGPT_REDIRECT_URI))
+        !absentOr('redirect_uri', client.redirectUris))
     ) {
       refuse('invalid_grant');
       return;
@@ -464,12 +502,14 @@ export class Pairing {
     const exchanged: Exchange =
       grantType === 'authorization_code'
         ? this.#store.exchange(
+            client.id,
             hashSecret(params.get('code') ?? ''),
             createHash('sha256').update(verifier).digest('base64url'),
             pair,
             now,
           )
         : this.#store.renew(
+            client.id,
             hashSecret(params.get('refresh_token') ?? ''),
             pair,
             now,
@@ -494,12 +534,13 @@ export class Pairing {
     });
   }
 
-  /** Back to ChatGPT, with `iss` (RFC 9207) on every answer, errors included. */
+  /** Back to the client, with `iss` (RFC 9207) on every answer, errors included. */
   #redirect(
     { res }: Exchanged,
+    redirectUri: string,
     fields: Readonly<Record<string, string | undefined>>,
   ): void {
-    const url = new URL(CHATGPT_REDIRECT_URI);
+    const url = new URL(redirectUri);
     for (const [name, value] of Object.entries({
       ...fields,
       iss: this.#addresses.issuer,
@@ -526,11 +567,13 @@ export class Pairing {
       res,
       status,
       this.#options,
+      signIn.client,
+      signIn.redirectUri,
       `${this.#addresses.issuer}/authorize`,
       {
         response_type: 'code',
-        client_id: CHATGPT_CLIENT_ID,
-        redirect_uri: CHATGPT_REDIRECT_URI,
+        client_id: signIn.client.clientId,
+        redirect_uri: signIn.redirectUri,
         code_challenge: signIn.challenge,
         code_challenge_method: 'S256',
         resource: this.#addresses.resource,

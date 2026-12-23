@@ -10,7 +10,7 @@ export interface Addresses {
 
 /**
  * Addresses come only from configuration, never from a request, so a forged
- * `Host` or forwarding header cannot change where ChatGPT is sent.
+ * `Host` or forwarding header cannot change where a client is sent.
  */
 export function addressesOf(endpoint: string): Addresses {
   const url = URL.parse(endpoint);

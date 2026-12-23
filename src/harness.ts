@@ -7,7 +7,8 @@ import { join } from 'node:path';
 
 import { expect, vi } from 'vitest';
 
-import { pair } from './operator.js';
+import { chatgpt, claude, type PairingClient } from './clients.js';
+import { pair, type OperatorOptions } from './operator.js';
 import { openPairing, type Pairing, type PairingEvent } from './pairing.js';
 
 /** What an owner would configure, and what each public path is mounted on. */
@@ -117,8 +118,12 @@ export class Harness {
     this.#onEvent = onEvent ?? ((event) => this.events.push(event));
   }
 
-  get operator(): { endpoint: string; database: string } {
-    return { endpoint: ENDPOINT, database: this.database };
+  get operator(): OperatorOptions {
+    return {
+      endpoint: ENDPOINT,
+      database: this.database,
+      clients: [chatgpt, claude],
+    };
   }
 
   get pairing(): Pairing {
@@ -136,9 +141,13 @@ export class Harness {
     return `http://127.0.0.1:${String(port)}`;
   }
 
-  async start(endpoint = ENDPOINT): Promise<void> {
+  async start(
+    endpoint = ENDPOINT,
+    clients: readonly PairingClient[] = [chatgpt, claude],
+  ): Promise<void> {
     this.#pairing = openPairing({
       endpoint,
+      clients,
       name: 'Notes',
       pairCommand: 'notes oauth pair',
       database: this.database,
@@ -193,9 +202,9 @@ export class Harness {
   };
 
   /** Mint a pairing code as the owner does, and read it off the terminal. */
-  pair(): string {
+  pair(client = 'chatgpt'): string {
     let printed = '';
-    pair(this.operator, {
+    pair(this.operator, client, {
       isTTY: true,
       write: (text) => {
         printed += text;
@@ -217,8 +226,8 @@ export class Harness {
     );
 
   /** Submit a good pairing code and return the authorization code. */
-  async approve(pairingCode: string): Promise<string> {
-    const response = await this.submit(pairingCode);
+  async approve(pairingCode: string, changes: Changes = {}): Promise<string> {
+    const response = await this.submit(pairingCode, changes);
     expect(response.status).toBe(303);
     const back = new URL(response.headers.get('location') ?? '');
     return back.searchParams.get('code') ?? '';
@@ -251,9 +260,14 @@ export class Harness {
       ...fields,
     });
 
-  /** Pair and sign in: the tokens ChatGPT would hold. */
-  async connect(): Promise<Tokens> {
-    return tokensOf(await this.exchange(await this.approve(this.pair())));
+  /** Pair and sign in: the tokens the client would hold. */
+  async connect(client: PairingClient = chatgpt): Promise<Tokens> {
+    const as = { client_id: client.clientId };
+    const code = await this.approve(this.pair(client.id), {
+      ...as,
+      redirect_uri: client.redirectUris[0],
+    });
+    return tokensOf(await this.exchange(code, as));
   }
 
   /** The status of an MCP request with `bearer`. */

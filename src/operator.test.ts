@@ -8,7 +8,7 @@ import {
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { at, DAY, Harness, MINUTE, tokensOf } from './harness.js';
 import { pair, revoke, status } from './operator.js';
@@ -28,7 +28,7 @@ describe('operator commands', () => {
     const written: string[] = [];
     const write = (text: string) => written.push(text);
     for (const output of [{ write }, { isTTY: false, write }]) {
-      expect(() => pair(server.operator, output)).toThrowError(
+      expect(() => pair(server.operator, 'chatgpt', output)).toThrowError(
         expect.objectContaining({ code: 'not_a_terminal' }),
       );
     }
@@ -36,12 +36,30 @@ describe('operator commands', () => {
     expect(await server.call(access)).toBe(200);
   });
 
+  it('names the clients it knows when asked for another', () => {
+    const write = vi.fn();
+    for (const command of [
+      () => pair(server.operator, 'chatgtp', { isTTY: true, write }),
+      () => revoke(server.operator, 'chatgtp'),
+    ]) {
+      expect(command).toThrowError(
+        expect.objectContaining({
+          code: 'invalid_option',
+          message: expect.stringContaining('chatgpt, claude'),
+        }),
+      );
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('reports the state from code to connection to expiry', async () => {
-    expect(status(server.operator)).toEqual({ state: 'none' });
+    const current = () => status(server.operator)[0];
+    expect(current()).toEqual({ client: 'chatgpt', state: 'none' });
     const began = Date.now();
     at(began, 0);
     const code = server.pair();
-    expect(status(server.operator)).toEqual({
+    expect(current()).toEqual({
+      client: 'chatgpt',
       state: 'waiting',
       pairedAt: new Date(began),
       expiresAt: new Date(began + 10 * MINUTE),
@@ -49,21 +67,27 @@ describe('operator commands', () => {
     const tokens = await tokensOf(
       await server.exchange(await server.approve(code)),
     );
-    expect(status(server.operator)).toEqual({
+    expect(current()).toEqual({
+      client: 'chatgpt',
       state: 'connected',
       pairedAt: new Date(began),
       expiresAt: new Date(began + 30 * DAY),
     });
     at(began, DAY);
     await tokensOf(await server.renew(tokens.refresh_token));
-    expect(status(server.operator)).toEqual({
+    expect(current()).toEqual({
+      client: 'chatgpt',
       state: 'connected',
       pairedAt: new Date(began),
       renewedAt: new Date(began + DAY),
       expiresAt: new Date(began + 31 * DAY),
     });
+    expect(status(server.operator)[1]).toEqual({
+      client: 'claude',
+      state: 'none',
+    });
     at(began, 32 * DAY);
-    expect(status(server.operator)).toEqual({ state: 'none' });
+    expect(current()).toEqual({ client: 'chatgpt', state: 'none' });
   });
 });
 
@@ -76,7 +100,7 @@ describe('the database file', () => {
 
   afterEach(() => server.dispose());
 
-  const open = () => revoke(server.operator);
+  const open = () => revoke(server.operator, 'chatgpt');
   const refusedAs = (code: string) => {
     expect(open).toThrowError(expect.objectContaining({ code }));
   };
@@ -98,7 +122,10 @@ describe('the database file', () => {
     mkdirSync(shared);
     chmodSync(shared, 0o777);
     expect(() =>
-      revoke({ ...server.operator, database: join(shared, 'pairing.sqlite') }),
+      revoke(
+        { ...server.operator, database: join(shared, 'pairing.sqlite') },
+        'chatgpt',
+      ),
     ).toThrowError(expect.objectContaining({ code: 'store_permissions' }));
   });
 
@@ -116,18 +143,21 @@ describe('the database file', () => {
 
   it('is refused at a relative path, which each process would resolve its own way', () => {
     for (const database of ['pairing.sqlite', ':memory:']) {
-      expect(() => revoke({ ...server.operator, database })).toThrowError(
-        expect.objectContaining({ code: 'invalid_option' }),
-      );
+      expect(() =>
+        revoke({ ...server.operator, database }, 'chatgpt'),
+      ).toThrowError(expect.objectContaining({ code: 'invalid_option' }));
     }
   });
 
   it('is refused when its directory is missing', () => {
     expect(() =>
-      revoke({
-        ...server.operator,
-        database: join(server.directory, 'missing', 'pairing.sqlite'),
-      }),
+      revoke(
+        {
+          ...server.operator,
+          database: join(server.directory, 'missing', 'pairing.sqlite'),
+        },
+        'chatgpt',
+      ),
     ).toThrowError(expect.objectContaining({ code: 'store_unreadable' }));
   });
 });
