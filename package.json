@@ -1,0 +1,65 @@
+{
+  "name": "@tkstang/mcp-pairing-auth",
+  "version": "0.1.0",
+  "description": "Pairing-code OAuth sign-in for a single-owner MCP server, so ChatGPT can connect without accounts or a secret URL.",
+  "keywords": [
+    "chatgpt",
+    "mcp",
+    "model-context-protocol",
+    "oauth",
+    "pairing"
+  ],
+  "homepage": "https://github.com/tkstang/mcp-pairing-auth#readme",
+  "bugs": "https://github.com/tkstang/mcp-pairing-auth/issues",
+  "license": "MIT",
+  "author": "Thomas Stang",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tkstang/mcp-pairing-auth.git"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check:agents": "node tools/check-no-claude-md.mjs",
+    "prepare": "node tools/install-hooks.mjs",
+    "prepack": "pnpm run build",
+    "validate": "bash scripts/validate.sh"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^21.0.2",
+    "@commitlint/config-conventional": "^21.0.2",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/express": "^5.0.3",
+    "@types/node": "^24.13.2",
+    "express": "5.2.1",
+    "fastify": "^5.8.5",
+    "lint-staged": "^17.0.8",
+    "oxfmt": "0.55.0",
+    "oxlint": "^1.70.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.9"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.18.0"
+}

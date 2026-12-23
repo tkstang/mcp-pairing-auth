@@ -1,0 +1,119 @@
+import {
+  chmodSync,
+  mkdirSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { at, DAY, Harness, MINUTE, tokensOf } from './harness.js';
+import { pair, revoke, status } from './operator.js';
+
+describe('operator commands', () => {
+  let server: Harness;
+
+  beforeEach(async () => {
+    server = new Harness();
+    await server.start();
+  });
+
+  afterEach(() => server.dispose());
+
+  it('prints a code only to a terminal, and changes nothing otherwise', async () => {
+    const { access_token: access } = await server.connect();
+    const written: string[] = [];
+    const write = (text: string) => written.push(text);
+    for (const output of [{ write }, { isTTY: false, write }]) {
+      expect(() => pair(server.operator, output)).toThrowError(
+        expect.objectContaining({ code: 'not_a_terminal' }),
+      );
+    }
+    expect(written).toEqual([]);
+    expect(await server.call(access)).toBe(200);
+  });
+
+  it('reports the state from code to connection to expiry', async () => {
+    expect(status(server.operator)).toEqual({ state: 'none' });
+    const began = Date.now();
+    at(began, 0);
+    const code = server.pair();
+    expect(status(server.operator)).toEqual({
+      state: 'waiting',
+      pairedAt: new Date(began),
+      expiresAt: new Date(began + 10 * MINUTE),
+    });
+    const tokens = await tokensOf(
+      await server.exchange(await server.approve(code)),
+    );
+    at(began, DAY);
+    await tokensOf(await server.renew(tokens.refresh_token));
+    expect(status(server.operator)).toEqual({
+      state: 'connected',
+      pairedAt: new Date(began),
+      renewedAt: new Date(began + DAY),
+      expiresAt: new Date(began + 31 * DAY),
+    });
+    at(began, 32 * DAY);
+    expect(status(server.operator)).toEqual({ state: 'none' });
+  });
+});
+
+describe('the database file', () => {
+  let server: Harness;
+
+  beforeEach(() => {
+    server = new Harness();
+  });
+
+  afterEach(() => server.dispose());
+
+  const open = () => revoke(server.operator);
+  const refusedAs = (code: string) => {
+    expect(open).toThrowError(expect.objectContaining({ code }));
+  };
+
+  it('is created private, and refused once others can read it', () => {
+    open();
+    expect(statSync(server.database).mode & 0o777).toBe(0o600);
+    chmodSync(server.database, 0o640);
+    refusedAs('store_permissions');
+  });
+
+  it('is refused through a symlink or in a directory others can write', () => {
+    const real = join(server.directory, 'real.sqlite');
+    writeFileSync(real, '', { mode: 0o600 });
+    symlinkSync(real, server.database);
+    refusedAs('store_permissions');
+
+    const shared = join(server.directory, 'shared');
+    mkdirSync(shared);
+    chmodSync(shared, 0o777);
+    expect(() =>
+      revoke({ ...server.operator, database: join(shared, 'pairing.sqlite') }),
+    ).toThrowError(expect.objectContaining({ code: 'store_permissions' }));
+  });
+
+  it("is refused, and left alone, when it is another program's", () => {
+    const other = new DatabaseSync(server.database);
+    other.exec('CREATE TABLE notes (text TEXT)');
+    chmodSync(server.database, 0o600);
+    refusedAs('store_unreadable');
+    expect(other.prepare('SELECT name FROM sqlite_schema').all()).toMatchObject(
+      [{ name: 'notes' }],
+    );
+    other.close();
+  });
+
+  it('is refused when its directory is missing', () => {
+    expect(() =>
+      revoke({
+        ...server.operator,
+        database: join(server.directory, 'missing', 'pairing.sqlite'),
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'store_unreadable' }));
+  });
+});

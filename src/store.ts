@@ -1,0 +1,419 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { closeSync, constants, lstatSync, openSync, type Stats } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+
+import { PairingError } from './errors.js';
+
+/** How long one process waits while the other holds the file's lock. */
+const BUSY_TIMEOUT_MS = 2000;
+
+const SCHEMA_VERSION = 1;
+
+/**
+ * One connection at a time: `pairing` has at most one row, from the minting of
+ * a pairing code to the end of the connection it led to. Deleting the row
+ * deletes its tokens, so nothing outlives it. Only hashes are stored. Times
+ * are milliseconds since the epoch.
+ */
+const SCHEMA = `
+CREATE TABLE pairing (
+  only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+  -- New for each pairing code, and the same through every renewal.
+  grant_id TEXT NOT NULL UNIQUE,
+  endpoint TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  -- Until the pairing code is used, then null.
+  pairing_hash TEXT,
+  pairing_expires_at INTEGER NOT NULL,
+  -- From then on: the authorization code it produced.
+  code_hash TEXT,
+  code_challenge TEXT,
+  code_expires_at INTEGER,
+  exchanged_at INTEGER,
+  renewed_at INTEGER
+) STRICT;
+
+CREATE TABLE tokens (
+  token_hash TEXT PRIMARY KEY,
+  grant_id TEXT NOT NULL REFERENCES pairing (grant_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+  expires_at INTEGER NOT NULL,
+  -- When a refresh token was exchanged for the next pair.
+  used_at INTEGER
+) STRICT;
+
+PRAGMA user_version = ${String(SCHEMA_VERSION)};
+`;
+
+/** The hashes and expiry times of a new access and refresh token. */
+export interface TokenPair {
+  readonly accessHash: string;
+  readonly accessExpiresAt: number;
+  readonly refreshHash: string;
+  readonly refreshExpiresAt: number;
+}
+
+/**
+ * What presenting an authorization code or refresh token did. `replayed`: it
+ * had been used before, so the connection has ended.
+ */
+export type Exchange =
+  | { readonly result: 'ok' | 'replayed'; readonly grantId: string }
+  | { readonly result: 'invalid' };
+
+const INVALID: Exchange = { result: 'invalid' };
+
+interface PairingRow {
+  grant_id: string;
+  created_at: number;
+  pairing_hash: string | null;
+  pairing_expires_at: number;
+  code_hash: string | null;
+  code_challenge: string | null;
+  code_expires_at: number | null;
+  exchanged_at: number | null;
+  renewed_at: number | null;
+}
+
+/**
+ * The state of one server's sign-in, in a file the server and its operator
+ * command both write. Every change reads what it depends on inside the same
+ * `BEGIN IMMEDIATE` transaction, so a code the other process has just
+ * replaced or revoked is never acted on.
+ */
+export class PairingStore {
+  readonly #database: DatabaseSync;
+  readonly #endpoint: string;
+
+  constructor(path: string, endpoint: string) {
+    this.#database = openPrivate(path);
+    this.#endpoint = endpoint;
+  }
+
+  /** Forget a connection made for another endpoint. The server calls it on start. */
+  dropOtherEndpoints(): void {
+    this.#write(() => {
+      this.#run('DELETE FROM pairing WHERE endpoint <> ?', this.#endpoint);
+    });
+  }
+
+  /** Record a new pairing code. Whatever was connected ends here. */
+  mint(pairingHash: string, now: number, expiresAt: number): void {
+    this.#write(() => {
+      this.#run('DELETE FROM pairing');
+      this.#run(
+        `INSERT INTO pairing (only_row, grant_id, endpoint, created_at,
+           pairing_hash, pairing_expires_at)
+         VALUES (1, ?, ?, ?, ?, ?)`,
+        randomUUID(),
+        this.#endpoint,
+        now,
+        pairingHash,
+        expiresAt,
+      );
+    });
+  }
+
+  /** Use up a pairing code for an authorization code. The grant ID, or null. */
+  redeem(
+    pairingHash: string,
+    code: {
+      readonly hash: string;
+      readonly challenge: string;
+      readonly expiresAt: number;
+    },
+    now: number,
+  ): string | null {
+    return this.#write(() => {
+      const row = this.#row();
+      if (
+        row === undefined ||
+        row.pairing_hash === null ||
+        !sameHash(row.pairing_hash, pairingHash) ||
+        row.pairing_expires_at <= now
+      ) {
+        return null;
+      }
+      this.#run(
+        `UPDATE pairing SET pairing_hash = NULL, code_hash = ?,
+           code_challenge = ?, code_expires_at = ?`,
+        code.hash,
+        code.challenge,
+        code.expiresAt,
+      );
+      return row.grant_id;
+    });
+  }
+
+  /**
+   * Exchange an authorization code for `pair`. The code gets one attempt: a
+   * wrong challenge ends the waiting sign-in. Once exchanged, only a second
+   * use with the right challenge ends the connection: a code alone does not
+   * prove who holds it.
+   */
+  exchange(
+    codeHash: string,
+    challenge: string,
+    pair: TokenPair,
+    now: number,
+  ): Exchange {
+    return this.#write(() => {
+      const row = this.#row();
+      if (row === undefined || row.code_hash !== codeHash) {
+        return INVALID;
+      }
+      const proven = row.code_challenge === challenge;
+      if (row.exchanged_at !== null) {
+        if (!proven) {
+          return INVALID;
+        }
+        this.#end(row.grant_id);
+        return { result: 'replayed', grantId: row.grant_id };
+      }
+      if ((row.code_expires_at ?? 0) <= now || !proven) {
+        this.#end(row.grant_id);
+        return INVALID;
+      }
+      this.#run('UPDATE pairing SET exchanged_at = ?', now);
+      this.#insert(row.grant_id, pair);
+      return { result: 'ok', grantId: row.grant_id };
+    });
+  }
+
+  /**
+   * Exchange a refresh token for `pair`. One that was used before ends the
+   * connection it belongs to, until its own expiry; after that it is just
+   * expired.
+   */
+  renew(refreshHash: string, pair: TokenPair, now: number): Exchange {
+    return this.#write(() => {
+      const token = this.#get<{ grant_id: string; used_at: number | null }>(
+        `SELECT t.grant_id, t.used_at FROM tokens t JOIN pairing p USING (grant_id)
+         WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.expires_at > ?
+           AND p.endpoint = ?`,
+        refreshHash,
+        now,
+        this.#endpoint,
+      );
+      if (token === undefined) {
+        return INVALID;
+      }
+      if (token.used_at !== null) {
+        this.#end(token.grant_id);
+        return { result: 'replayed', grantId: token.grant_id };
+      }
+      this.#run('DELETE FROM tokens WHERE expires_at <= ?', now);
+      this.#run(
+        'UPDATE tokens SET used_at = ? WHERE token_hash = ?',
+        now,
+        refreshHash,
+      );
+      this.#run('UPDATE pairing SET renewed_at = ?', now);
+      this.#insert(token.grant_id, pair);
+      return { result: 'ok', grantId: token.grant_id };
+    });
+  }
+
+  /** The connection an unexpired access token belongs to, or null. */
+  accepts(accessHash: string, now: number): string | null {
+    return (
+      this.#get<{ grant_id: string }>(
+        `SELECT grant_id FROM tokens t JOIN pairing p USING (grant_id)
+         WHERE t.token_hash = ? AND t.kind = 'access' AND t.expires_at > ?
+           AND p.endpoint = ?`,
+        accessHash,
+        now,
+        this.#endpoint,
+      )?.grant_id ?? null
+    );
+  }
+
+  /** Whether this connection has not been replaced, revoked or ended. */
+  isActive(grantId: string): boolean {
+    const row = this.#row();
+    return row?.grant_id === grantId && row.exchanged_at !== null;
+  }
+
+  /** End everything: the pairing code, a sign-in in progress, the connection. */
+  revoke(): boolean {
+    return this.#write(() => this.#run('DELETE FROM pairing') > 0);
+  }
+
+  /** The row, and when its last usable refresh token expires. */
+  read(): { row: PairingRow; refreshExpiresAt: number | null } | null {
+    const row = this.#row();
+    if (row === undefined) {
+      return null;
+    }
+    const token = this.#get<{ expires_at: number | null }>(
+      `SELECT max(expires_at) AS expires_at FROM tokens
+       WHERE kind = 'refresh' AND used_at IS NULL`,
+    );
+    return { row, refreshExpiresAt: token?.expires_at ?? null };
+  }
+
+  close(): void {
+    if (this.#database.isOpen) {
+      this.#database.close();
+    }
+  }
+
+  #row(): PairingRow | undefined {
+    return this.#get<PairingRow>(
+      'SELECT * FROM pairing WHERE endpoint = ?',
+      this.#endpoint,
+    );
+  }
+
+  #end(grantId: string): void {
+    this.#run('DELETE FROM pairing WHERE grant_id = ?', grantId);
+  }
+
+  #insert(grantId: string, pair: TokenPair): void {
+    for (const [hash, kind, expiresAt] of [
+      [pair.accessHash, 'access', pair.accessExpiresAt],
+      [pair.refreshHash, 'refresh', pair.refreshExpiresAt],
+    ] as const) {
+      this.#run(
+        `INSERT INTO tokens (token_hash, grant_id, kind, expires_at)
+         VALUES (?, ?, ?, ?)`,
+        hash,
+        grantId,
+        kind,
+        expiresAt,
+      );
+    }
+  }
+
+  #get<Row>(sql: string, ...values: SQLInputValue[]): Row | undefined {
+    return this.#database.prepare(sql).get(...values) as Row | undefined;
+  }
+
+  #run(sql: string, ...values: SQLInputValue[]): number {
+    return Number(this.#database.prepare(sql).run(...values).changes);
+  }
+
+  #write<T>(body: () => T): T {
+    return immediately(this.#database, body);
+  }
+}
+
+function sameHash(a: string, b: string): boolean {
+  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+}
+
+function immediately<T>(database: DatabaseSync, body: () => T): T {
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    const result = body();
+    database.exec('COMMIT');
+    return result;
+  } catch (error) {
+    if (database.isTransaction) {
+      database.exec('ROLLBACK');
+    }
+    throw error;
+  }
+}
+
+/**
+ * Open the file, creating an empty one if there is none. It must be a regular
+ * file of this user's at mode 0600, not a symlink, in a directory of this
+ * user's that no one else can write.
+ */
+function openPrivate(path: string): DatabaseSync {
+  const directory = statOf(dirname(path));
+  if (directory === undefined || !directory.isDirectory()) {
+    throw new PairingError(
+      'store_unreadable',
+      `no directory for the pairing database: ${path}`,
+    );
+  }
+  if (!isOwn(directory) || (directory.mode & 0o022) !== 0) {
+    throw new PairingError(
+      'store_permissions',
+      `the directory of ${path} must belong to this user and be writable by no one else`,
+    );
+  }
+  if (statOf(path) === undefined) {
+    createEmpty(path);
+  }
+  const file = statOf(path);
+  if (
+    file?.isFile() !== true ||
+    !isOwn(file) ||
+    (file.mode & 0o777) !== 0o600
+  ) {
+    throw new PairingError(
+      'store_permissions',
+      `${path} must be a regular file of this user's with mode 0600`,
+    );
+  }
+  let database: DatabaseSync | undefined;
+  try {
+    database = new DatabaseSync(path, { timeout: BUSY_TIMEOUT_MS });
+    prepare(database);
+    return database;
+  } catch (cause) {
+    database?.close();
+    throw new PairingError(
+      'store_unreadable',
+      `${path} is not a pairing database this version can use`,
+      cause,
+    );
+  }
+}
+
+/** Create the tables in an empty file, and refuse any other file. */
+function prepare(database: DatabaseSync): void {
+  immediately(database, () => {
+    const { user_version: version } = database
+      .prepare('PRAGMA user_version')
+      .get() as { user_version: number };
+    const { tables } = database
+      .prepare('SELECT count(*) AS tables FROM sqlite_schema')
+      .get() as { tables: number };
+    if (version === 0 && tables === 0) {
+      database.exec(SCHEMA);
+    } else if (version !== SCHEMA_VERSION) {
+      throw new Error(`schema version ${String(version)}`);
+    }
+  });
+}
+
+function createEmpty(path: string): void {
+  try {
+    closeSync(
+      openSync(
+        path,
+        constants.O_WRONLY |
+          constants.O_CREAT |
+          constants.O_EXCL |
+          constants.O_NOFOLLOW,
+        0o600,
+      ),
+    );
+  } catch (cause) {
+    // The other process may have created it first; the checks that follow decide.
+    if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') {
+      throw new PairingError(
+        'store_unreadable',
+        `cannot create ${path}`,
+        cause,
+      );
+    }
+  }
+}
+
+function statOf(path: string): Stats | undefined {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch (cause) {
+    throw new PairingError('store_unreadable', `cannot read ${path}`, cause);
+  }
+}
+
+function isOwn(stats: Stats): boolean {
+  return stats.uid === process.getuid?.();
+}
