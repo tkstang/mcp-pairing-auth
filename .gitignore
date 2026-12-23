@@ -1,0 +1,10 @@
+node_modules
+dist
+*.tsbuildinfo
+.DS_Store
+.mcp.json
+*.log
+
+*.tgz
+*.sqlite
+*.sqlite-journal
