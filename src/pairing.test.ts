@@ -10,7 +10,7 @@ import {
 } from '@modelcontextprotocol/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { chatgpt, claude } from './clients.js';
+import { chatgpt, claude, type PairingClient } from './clients.js';
 import {
   at,
   CHALLENGE,
@@ -51,7 +51,7 @@ describe('sign-in', () => {
   it.each([chatgpt, claude])(
     'lets a standard MCP client sign in as $name and renew',
     async (app) => {
-      const [redirectUri] = app.redirectUris;
+      const { redirectUri } = app;
       let stored: StoredOAuthTokens | undefined;
       let identity: StoredOAuthClientInformation | undefined;
       let sentTo: URL | undefined;
@@ -131,7 +131,7 @@ describe('sign-in', () => {
   it('keeps two clients apart', async () => {
     const asClaude = {
       client_id: claude.clientId,
-      redirect_uri: claude.redirectUris[0],
+      redirect_uri: claude.redirectUri,
     };
     // A code minted for one is no use to the other, and is not spent by it.
     const pairingCode = server.pair();
@@ -170,6 +170,43 @@ describe('sign-in', () => {
     await server.stop();
     await server.start();
     expect(await server.call(first.access_token)).toBe(401);
+  });
+
+  it.each([
+    ['client ID', { ...chatgpt, clientId: 'https://other.example/client' }],
+    ['redirect address', { ...chatgpt, redirectUri: 'https://other.example/' }],
+  ])(
+    'gives an app with another %s nothing its namesake was approved for',
+    async (_what, app) => {
+      const restartWith = async (client: PairingClient) => {
+        await server.stop();
+        await server.start(ENDPOINT, [client]);
+      };
+      const as = { client_id: app.clientId, redirect_uri: app.redirectUri };
+      const tokens = await server.connect();
+      await restartWith(app);
+      expect(await server.call(tokens.access_token)).toBe(401);
+      expect(await refusal(await server.renew(tokens.refresh_token, as))).toBe(
+        'invalid_grant',
+      );
+
+      await restartWith(chatgpt);
+      const code = await server.approve(server.pair());
+      await restartWith(app);
+      expect(await refusal(await server.exchange(code, as))).toBe(
+        'invalid_grant',
+      );
+
+      // The owner's command still has the old entry.
+      expect((await server.submit(server.pair(), as)).status).toBe(400);
+    },
+  );
+
+  it('keeps the connection of an app that is only called something else', async () => {
+    const { access_token: access } = await server.connect();
+    await server.stop();
+    await server.start(ENDPOINT, [{ ...chatgpt, name: 'My ChatGPT' }]);
+    expect(await server.call(access)).toBe(200);
   });
 
   it('publishes metadata built from the endpoint, whatever the request says', async () => {
@@ -475,15 +512,17 @@ describe('sign-in', () => {
 
   it('goes by the refresh token still in use when the clock was set back', async () => {
     const began = Date.now();
-    at(began, 10 * DAY);
+    at(began, 40 * DAY);
     const tokens = await server.connect();
     const grantId =
       server.pairing.authenticate(`Bearer ${tokens.access_token}`)?.grantId ??
       '';
     at(began, 0);
     await tokensOf(await server.renew(tokens.refresh_token));
+    // The first access token expires an hour into day 40, the connection on day 30.
     at(began, 31 * DAY);
     expect(server.pairing.isActive(grantId)).toBe(false);
+    expect(await server.call(tokens.access_token)).toBe(401);
   });
 
   it('keeps the connection across a restart, and drops it for good when the endpoint changes', async () => {
@@ -716,6 +755,8 @@ describe('options', () => {
       'https://mcp.example/',
       'https://mcp.example/mcp/',
       'https://mcp.example/mcp?key=1',
+      'https://mcp.example/mcp?',
+      'https://mcp.example/mcp#',
       'https://user:pass@mcp.example/mcp',
       'https://MCP.example/mcp',
       'mcp.example/mcp',
@@ -738,8 +779,12 @@ describe('options', () => {
       [chatgpt, chatgpt],
       [chatgpt, { ...chatgpt, id: 'other' }],
       [{ ...chatgpt, id: 'Chat GPT' }],
-      [{ ...chatgpt, redirectUris: ['http://chatgpt.com/callback'] as const }],
-      [{ ...chatgpt, redirectUris: ['app://callback'] as const }],
+      // As a configuration file might leave it.
+      [{ ...chatgpt, id: undefined as unknown as string }],
+      [{ ...chatgpt, name: undefined as unknown as string }],
+      [{ ...chatgpt, redirectUri: undefined as unknown as string }],
+      [{ ...chatgpt, redirectUri: 'http://chatgpt.com/callback' }],
+      [{ ...chatgpt, redirectUri: 'app://callback' }],
     ]) {
       expect(() =>
         openPairing({

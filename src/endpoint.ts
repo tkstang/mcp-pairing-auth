@@ -22,7 +22,8 @@ export function addressesOf(endpoint: string): Addresses {
     url.search !== '' ||
     url.hash !== '' ||
     url.href !== endpoint ||
-    !url.pathname.endsWith('/mcp')
+    // The text itself: `/mcp?` and `/mcp#` parse as if nothing followed.
+    !endpoint.endsWith('/mcp')
   ) {
     throw new PairingError(
       'invalid_option',

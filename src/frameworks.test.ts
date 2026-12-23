@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type RequestHandler } from 'express';
 import fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -77,19 +77,34 @@ describe.each([
   });
 });
 
-it('answers at once when a body parser has already read the request', async () => {
-  const server = new Harness((pairing) => {
-    const app = express();
-    app.use(express.urlencoded({ extended: false }));
-    app.use((req, res) => {
-      void pairing.handle(req, res);
+it.each<[string, RequestHandler]>([
+  ['read the body', express.urlencoded({ extended: false })],
+  [
+    'set its encoding',
+    (req, _res, next) => {
+      req.setEncoding('utf8');
+      next();
+    },
+  ],
+])(
+  'answers at once when something before it has %s',
+  async (_what, interfere) => {
+    const server = new Harness((pairing) => {
+      const app = express();
+      app.use(interfere);
+      app.use((req, res) => {
+        void pairing.handle(req, res);
+      });
+      return app;
     });
-    return app;
-  });
-  await server.start();
-  expect((await server.renew('anything')).status).toBe(500);
-  expect(server.events).toEqual([
-    { route: 'token', status: 500, outcome: 'body_already_read' },
-  ]);
-  await server.dispose();
-});
+    await server.start();
+    try {
+      expect((await server.renew('anything')).status).toBe(500);
+      expect(server.events).toEqual([
+        { route: 'token', status: 500, outcome: 'body_already_read' },
+      ]);
+    } finally {
+      await server.dispose();
+    }
+  },
+);

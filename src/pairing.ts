@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import { checkClients, type PairingClient } from './clients.js';
+import { checkClients, isText, type PairingClient } from './clients.js';
 import { addressesOf, type Addresses } from './endpoint.js';
 import { PairingError } from './errors.js';
 import { NO_STORE, readBody, sendJson } from './http.js';
@@ -100,7 +100,6 @@ interface Exchanged {
 /** A sign-in request from an allowed client, to one of its own addresses. */
 interface SignIn {
   readonly client: PairingClient;
-  readonly redirectUri: string;
   readonly state: string | undefined;
   readonly challenge: string;
 }
@@ -133,7 +132,7 @@ export class Pairing {
 
   /** @internal Use `openPairing`. */
   constructor(options: PairingOptions) {
-    if (options.name === '' || options.pairCommand === '') {
+    if (!isText(options.name) || !isText(options.pairCommand)) {
       throw new PairingError(
         'invalid_option',
         'name and pairCommand must not be empty',
@@ -149,7 +148,7 @@ export class Pairing {
       BUSY_TIMEOUT_MS,
     );
     try {
-      this.#store.dropAllBut(options.clients.map(({ id }) => id));
+      this.#store.dropAllBut(options.clients);
     } catch (cause) {
       this.#store.close();
       throw new PairingError(
@@ -211,7 +210,7 @@ export class Pairing {
    * the database cannot be read.
    */
   isActive(grantId: string): boolean {
-    return this.#read(() => this.#store.isActive(grantId, Date.now())) ?? false;
+    return this.#read(() => this.#store.active(grantId, Date.now())) != null;
   }
 
   /**
@@ -305,8 +304,8 @@ export class Pairing {
       this.#unavailable(exchange);
       return;
     }
-    if (req.readableEnded) {
-      // A body parser ran first. Without this the read would wait in vain.
+    if (req.readableEnded || req.readableEncoding !== null) {
+      // Something else read the body first, or changed how it is read.
       record.outcome = 'body_already_read';
       sendJson(res, 500, { error: 'server_error' });
       return;
@@ -347,12 +346,9 @@ export class Pairing {
     if (client !== undefined) {
       record.client = client.id;
     }
-    const redirectUri = client?.redirectUris.find(
-      (uri) => uri === params.get('redirect_uri'),
-    );
     if (
       client === undefined ||
-      redirectUri === undefined ||
+      client.redirectUri !== params.get('redirect_uri') ||
       hasRepeats(params)
     ) {
       return {
@@ -365,7 +361,7 @@ export class Pairing {
     const refuse = (error: string): ParsedSignIn => ({
       ok: false,
       error,
-      redirectUri,
+      redirectUri: client.redirectUri,
       state,
     });
     if (params.get('response_type') !== 'code') {
@@ -381,7 +377,7 @@ export class Pairing {
     if (params.get('resource') !== this.#addresses.resource) {
       return refuse('invalid_target');
     }
-    return { ok: true, signIn: { client, redirectUri, state, challenge } };
+    return { ok: true, signIn: { client, state, challenge } };
   }
 
   #clientOf(params: URLSearchParams): PairingClient | undefined {
@@ -420,7 +416,7 @@ export class Pairing {
     const now = Date.now();
     const code = newToken();
     const grantId = this.#store.redeem(
-      signIn.client.id,
+      signIn.client,
       hashPairingCode(params.get('pairing_code') ?? ''),
       {
         hash: hashSecret(code),
@@ -440,7 +436,7 @@ export class Pairing {
       return;
     }
     exchange.record.grantId = grantId;
-    this.#redirect(exchange, signIn.redirectUri, {
+    this.#redirect(exchange, signIn.client.redirectUri, {
       code,
       state: signIn.state,
     });
@@ -452,8 +448,8 @@ export class Pairing {
       record.outcome = outcome;
       sendJson(res, 400, { error });
     };
-    const absentOr = (name: string, values: readonly string[]): boolean =>
-      !params.has(name) || values.includes(params.get(name) ?? '');
+    const absentOr = (name: string, value: string): boolean =>
+      !params.has(name) || params.get(name) === value;
     if (hasRepeats(params)) {
       refuse('invalid_request');
       return;
@@ -472,7 +468,7 @@ export class Pairing {
       refuse('invalid_client');
       return;
     }
-    if (!absentOr('resource', [this.#addresses.resource])) {
+    if (!absentOr('resource', this.#addresses.resource)) {
       refuse('invalid_target');
       return;
     }
@@ -485,7 +481,7 @@ export class Pairing {
     if (
       grantType === 'authorization_code' &&
       (!PKCE_VERIFIER.test(verifier) ||
-        !absentOr('redirect_uri', client.redirectUris))
+        !absentOr('redirect_uri', client.redirectUri))
     ) {
       refuse('invalid_grant');
       return;
@@ -502,14 +498,14 @@ export class Pairing {
     const exchanged: Exchange =
       grantType === 'authorization_code'
         ? this.#store.exchange(
-            client.id,
+            client,
             hashSecret(params.get('code') ?? ''),
             createHash('sha256').update(verifier).digest('base64url'),
             pair,
             now,
           )
         : this.#store.renew(
-            client.id,
+            client,
             hashSecret(params.get('refresh_token') ?? ''),
             pair,
             now,
@@ -568,12 +564,11 @@ export class Pairing {
       status,
       this.#options,
       signIn.client,
-      signIn.redirectUri,
       `${this.#addresses.issuer}/authorize`,
       {
         response_type: 'code',
         client_id: signIn.client.clientId,
-        redirect_uri: signIn.redirectUri,
+        redirect_uri: signIn.client.redirectUri,
         code_challenge: signIn.challenge,
         code_challenge_method: 'S256',
         resource: this.#addresses.resource,

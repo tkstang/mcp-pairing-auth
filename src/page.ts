@@ -26,12 +26,11 @@ export function sendForm(
   status: number,
   options: PageOptions,
   client: PairingClient,
-  redirectUri: string,
   action: string,
   fields: Readonly<Record<string, string>>,
   problem?: string,
 ): void {
-  const { origin, host } = new URL(redirectUri);
+  const { origin, host } = new URL(client.redirectUri);
   const app = escapeHtml(client.name);
   const hidden = Object.entries(fields)
     .map(

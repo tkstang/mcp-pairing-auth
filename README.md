@@ -27,15 +27,15 @@ own name in your server.
 | Claude on the web, desktop and mobile | The `claude` preset  | No. It uses the identity Claude publishes                                                                       |
 | Another app                           | Your own entry       | No                                                                                                              |
 
-An entry of your own needs an OAuth client ID that stays the same and exact
-redirect addresses, either published by the app or entered in its settings:
+An entry of your own needs an OAuth client ID and one redirect address that stay
+the same, either published by the app or entered in its settings:
 
 ```ts
 const myApp = {
   id: 'my-app',
   name: 'My App',
   clientId: 'https://app.example/oauth/client.json',
-  redirectUris: ['https://app.example/oauth/callback'],
+  redirectUri: 'https://app.example/oauth/callback',
 };
 ```
 
@@ -133,10 +133,22 @@ same `endpoint`, `database` and `clients`. The server can keep running.
 import { pair, revoke, status } from '@tkstang/mcp-pairing-auth';
 
 const options = { endpoint, database, clients: [chatgpt, claude] };
-pair(options, 'chatgpt'); // prints a code, and ends ChatGPT's current connection
-revoke(options, 'chatgpt'); // ends its connection from the next request
-status(options); // [{ client, state: 'none' | 'waiting' | 'connected', ... }]
+
+// Each is a command of its own.
+switch (command) {
+  case 'pair':
+    pair(options, client); // prints a code, and ends that app's connection
+    break;
+  case 'revoke':
+    revoke(options, client); // ends its connection from the next request
+    break;
+  case 'status':
+    console.log(status(options)); // [{ client: 'chatgpt', state: 'none', ... }]
+    break;
+}
 ```
+
+`state` is `none`, `waiting` or `connected`.
 
 `pair` prints to a terminal or fails with `not_a_terminal`, so an agent whose
 output is captured gets no code by simply running it. Over SSH, use `ssh -t`.
@@ -216,7 +228,8 @@ stolen token, so it ends the connection.
   bodies, query strings and redirect addresses.
 - Your server decides what each app may do. Anyone who controls your account in
   that app has the same access.
-- Taking an app out of `clients` ends its connection when the server restarts.
+- Taking an app out of `clients`, or changing its client ID or redirect address,
+  ends its connection when the server restarts.
 - Wrong codes are not counted. A code is 50 random bits and lasts 10 minutes, so
   guessing is impractical. Limit request rates at your proxy if load concerns
   you.

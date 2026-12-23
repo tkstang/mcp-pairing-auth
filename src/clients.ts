@@ -1,8 +1,8 @@
 import { PairingError } from './errors.js';
 
 /**
- * An app that may ask to sign in. Its OAuth client ID and redirect addresses
- * are fixed by the server's owner: nothing is registered or fetched, so no
+ * An app that may ask to sign in. Its OAuth client ID and redirect address are
+ * fixed by the server's owner: nothing is registered or fetched, so no
  * request to this package causes an outbound one.
  */
 export interface PairingClient {
@@ -12,8 +12,8 @@ export interface PairingClient {
   readonly name: string;
   /** The OAuth client ID it presents. For many apps this is a URL. */
   readonly clientId: string;
-  /** Every address it may be sent back to, matched exactly. */
-  readonly redirectUris: readonly [string, ...string[]];
+  /** The address it is sent back to, matched exactly. */
+  readonly redirectUri: string;
 }
 
 /** From https://chatgpt.com/oauth/client.json, read on 2026-12-22. */
@@ -21,7 +21,7 @@ export const chatgpt: PairingClient = {
   id: 'chatgpt',
   name: 'ChatGPT',
   clientId: 'https://chatgpt.com/oauth/client.json',
-  redirectUris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+  redirectUri: 'https://chatgpt.com/connector_platform_oauth_redirect',
 };
 
 /**
@@ -32,44 +32,39 @@ export const claude: PairingClient = {
   id: 'claude',
   name: 'Claude',
   clientId: 'https://claude.ai/oauth/mcp-oauth-client-metadata',
-  redirectUris: ['https://claude.ai/api/mcp/auth_callback'],
+  redirectUri: 'https://claude.ai/api/mcp/auth_callback',
 };
 
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+/** Checks values, not only types: a server may read its clients from a file. */
 export function checkClients(clients: readonly PairingClient[]): void {
-  if (clients.length === 0) {
-    refuse('clients must name at least one app');
+  if (!Array.isArray(clients) || clients.length === 0) {
+    refuse('clients must list at least one app');
   }
-  for (const [index, client] of clients.entries()) {
-    if (!ID.test(client.id)) {
+  const seen = new Set<string>();
+  for (const { id, name, clientId, redirectUri } of clients) {
+    if (!isText(id) || !ID.test(id)) {
+      refuse('a client id must be lowercase letters, digits and hyphens');
+    }
+    if (!isText(name) || !isText(clientId)) {
+      refuse(`client ${id} needs a name and an OAuth client ID`);
+    }
+    if (!isText(redirectUri) || !isRedirect(redirectUri)) {
       refuse(
-        `client id ${client.id} must be lowercase letters, digits and hyphens`,
+        `client ${id} needs a redirect address that is https, or http on this machine`,
       );
     }
-    if (client.name === '' || client.clientId === '') {
-      refuse(`client ${client.id} needs a name and an OAuth client ID`);
+    if (seen.has(`id ${id}`) || seen.has(`oauth ${clientId}`)) {
+      refuse(`client ${id} is listed twice`);
     }
-    if (
-      clients
-        .slice(0, index)
-        .some(
-          (other) =>
-            other.id === client.id || other.clientId === client.clientId,
-        )
-    ) {
-      refuse(`client ${client.id} is listed twice`);
-    }
-    if (
-      client.redirectUris.length === 0 ||
-      !client.redirectUris.every(isRedirect)
-    ) {
-      refuse(
-        `client ${client.id} needs redirect addresses that are https, or http on this machine`,
-      );
-    }
+    seen.add(`id ${id}`).add(`oauth ${clientId}`);
   }
+}
+
+export function isText(value: unknown): value is string {
+  return typeof value === 'string' && value !== '';
 }
 
 function refuse(message: string): never {

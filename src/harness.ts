@@ -265,7 +265,7 @@ export class Harness {
     const as = { client_id: client.clientId };
     const code = await this.approve(this.pair(client.id), {
       ...as,
-      redirect_uri: client.redirectUris[0],
+      redirect_uri: client.redirectUri,
     });
     return tokensOf(await this.exchange(code, as));
   }

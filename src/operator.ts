@@ -58,10 +58,10 @@ export function pair(
       'a pairing code is printed only to a terminal',
     );
   }
-  withStore(options, client, (store) => {
+  withStore(options, client, (store, app) => {
     const code = newPairingCode();
     const now = Date.now();
-    store.mint(client, hashPairingCode(code), now, now + PAIRING_TTL_MS);
+    store.mint(app, hashPairingCode(code), now, now + PAIRING_TTL_MS);
     terminal.write(`${code.slice(0, 5)}-${code.slice(5)}\n`);
   });
 }
@@ -76,9 +76,12 @@ export function revoke(options: OperatorOptions, client: string): boolean {
 
 /** Where each allowed client stands, in the order they are configured. */
 export function status(options: OperatorOptions): PairingStatus[] {
-  return withStore(options, undefined, (store) =>
-    options.clients.map(({ id }) => describe(id, store.row(id))),
-  );
+  const store = openStore(options);
+  try {
+    return options.clients.map((app) => describe(app.id, store.row(app)));
+  } finally {
+    store.close();
+  }
 }
 
 function describe(client: string, row: PairingRow | undefined): PairingStatus {
@@ -103,28 +106,27 @@ function describe(client: string, row: PairingRow | undefined): PairingStatus {
 
 function withStore<T>(
   options: OperatorOptions,
-  client: string | undefined,
-  body: (store: PairingStore) => T,
+  client: string,
+  body: (store: PairingStore, app: PairingClient) => T,
 ): T {
-  addressesOf(options.endpoint);
   checkClients(options.clients);
-  if (
-    client !== undefined &&
-    !options.clients.some(({ id }) => id === client)
-  ) {
+  const app = options.clients.find(({ id }) => id === client);
+  if (app === undefined) {
     throw new PairingError(
       'invalid_option',
       `no client ${client}: use one of ${options.clients.map(({ id }) => id).join(', ')}`,
     );
   }
-  const store = new PairingStore(
-    options.database,
-    options.endpoint,
-    BUSY_TIMEOUT_MS,
-  );
+  const store = openStore(options);
   try {
-    return body(store);
+    return body(store, app);
   } finally {
     store.close();
   }
+}
+
+function openStore(options: OperatorOptions): PairingStore {
+  checkClients(options.clients);
+  addressesOf(options.endpoint);
+  return new PairingStore(options.database, options.endpoint, BUSY_TIMEOUT_MS);
 }
