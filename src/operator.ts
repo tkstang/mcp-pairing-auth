@@ -128,5 +128,10 @@ function withStore<T>(
 function openStore(options: OperatorOptions): PairingStore {
   checkClients(options.clients);
   addressesOf(options.endpoint);
-  return new PairingStore(options.database, options.endpoint, BUSY_TIMEOUT_MS);
+  return new PairingStore(
+    options.database,
+    options.endpoint,
+    options.clients,
+    BUSY_TIMEOUT_MS,
+  );
 }

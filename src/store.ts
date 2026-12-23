@@ -95,29 +95,35 @@ export interface PairingRow {
 export class PairingStore {
   readonly #database: DatabaseSync;
   readonly #endpoint: string;
+  readonly #clients: readonly PairingClient[];
 
   /**
    * `busyTimeoutMs`: how long a call waits, blocking its process, while the
    * other process holds the file's lock.
    */
-  constructor(path: string, endpoint: string, busyTimeoutMs: number) {
+  constructor(
+    path: string,
+    endpoint: string,
+    clients: readonly PairingClient[],
+    busyTimeoutMs: number,
+  ) {
     this.#database = openPrivate(path, busyTimeoutMs);
     this.#endpoint = endpoint;
+    this.#clients = clients;
   }
 
   /**
    * Forget connections made for another endpoint, or for an app that is no
    * longer allowed as it was. The server calls it on start.
    */
-  dropAllBut(clients: readonly PairingClient[]): void {
+  dropStale(): void {
     this.#write(() => {
-      const rows = this.#database
-        .prepare('SELECT client, grant_id FROM pairing')
-        .all() as unknown as Pick<PairingRow, 'client' | 'grant_id'>[];
-      for (const row of rows) {
-        const client = clients.find(({ id }) => id === row.client);
-        if (client === undefined || this.row(client) === undefined) {
-          this.#end(row.grant_id);
+      const grants = this.#database
+        .prepare('SELECT grant_id FROM pairing')
+        .all() as unknown as Pick<PairingRow, 'grant_id'>[];
+      for (const { grant_id: grantId } of grants) {
+        if (this.#rowWhere('grant_id', grantId) === undefined) {
+          this.#end(grantId);
         }
       }
     });
@@ -295,11 +301,7 @@ export class PairingStore {
 
   /** A client's pairing code or connection. */
   row(client: PairingClient): PairingRow | undefined {
-    const row = this.#rowWhere('client', client.id);
-    return row?.oauth_client_id === client.clientId &&
-      row.redirect_uri === client.redirectUri
-      ? row
-      : undefined;
+    return this.#rowWhere('client', client.id);
   }
 
   close(): void {
@@ -308,11 +310,16 @@ export class PairingStore {
     }
   }
 
+  /**
+   * Every read of a connection comes through here, so none is ever seen for
+   * another endpoint, or for an app other than the one it was approved for: a
+   * second server on the same file may have been given a different list.
+   */
   #rowWhere(
     column: 'client' | 'grant_id',
     value: string,
   ): PairingRow | undefined {
-    return this.#get<PairingRow>(
+    const row = this.#get<PairingRow>(
       `SELECT p.*, (
          SELECT max(expires_at) FROM tokens t
          WHERE t.grant_id = p.grant_id AND t.kind = 'refresh'
@@ -323,6 +330,12 @@ export class PairingStore {
       value,
       this.#endpoint,
     );
+    const app = this.#clients.find(({ id }) => id === row?.client);
+    return app !== undefined &&
+      app.clientId === row?.oauth_client_id &&
+      app.redirectUri === row.redirect_uri
+      ? row
+      : undefined;
   }
 
   #end(grantId: string): void {

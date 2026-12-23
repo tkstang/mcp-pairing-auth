@@ -145,10 +145,11 @@ export class Pairing {
     this.#store = new PairingStore(
       options.database,
       options.endpoint,
+      options.clients,
       BUSY_TIMEOUT_MS,
     );
     try {
-      this.#store.dropAllBut(options.clients);
+      this.#store.dropStale();
     } catch (cause) {
       this.#store.close();
       throw new PairingError(

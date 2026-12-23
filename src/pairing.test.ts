@@ -202,6 +202,25 @@ describe('sign-in', () => {
     },
   );
 
+  it('does not take on what a second server on the same file approves for another app', async () => {
+    // As when a new release starts before the old one has stopped.
+    const next = openPairing({
+      ...server.operator,
+      clients: [{ ...chatgpt, clientId: 'https://other.example/client' }],
+      name: 'Notes',
+      pairCommand: 'notes oauth pair',
+    });
+    try {
+      const { access_token: access } = await server.connect();
+      const caller = server.pairing.authenticate(`Bearer ${access}`);
+      expect(caller?.client).toBe('chatgpt');
+      expect(next.authenticate(`Bearer ${access}`)).toBeNull();
+      expect(next.isActive(caller?.grantId ?? '')).toBe(false);
+    } finally {
+      next.close();
+    }
+  });
+
   it('keeps the connection of an app that is only called something else', async () => {
     const { access_token: access } = await server.connect();
     await server.stop();
