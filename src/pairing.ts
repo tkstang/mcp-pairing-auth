@@ -139,13 +139,16 @@ export class Pairing {
       );
     }
     checkClients(options.clients);
-    this.#options = options;
+    // A copy, so that nothing the caller changes later can make the request
+    // checks and the store disagree about who is allowed.
+    const clients = options.clients.map((client) => ({ ...client }));
+    this.#options = { ...options, clients };
     this.#addresses = addressesOf(options.endpoint);
     this.challenge = `Bearer resource_metadata="${this.#addresses.resourceMetadata}"`;
     this.#store = new PairingStore(
       options.database,
       options.endpoint,
-      options.clients,
+      clients,
       BUSY_TIMEOUT_MS,
     );
     try {

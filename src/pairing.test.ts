@@ -221,6 +221,19 @@ describe('sign-in', () => {
     }
   });
 
+  it('goes by the apps it was opened with, whatever happens to the list later', async () => {
+    await server.stop();
+    const app = { ...chatgpt };
+    const clients = [app];
+    await server.start(ENDPOINT, clients);
+    app.clientId = 'https://other.example/client';
+    clients.push(claude);
+    const as = { client_id: app.clientId };
+    expect((await server.submit(server.pair(), as)).status).toBe(400);
+    const { access_token: access } = await server.connect();
+    expect(await server.call(access)).toBe(200);
+  });
+
   it('keeps the connection of an app that is only called something else', async () => {
     const { access_token: access } = await server.connect();
     await server.stop();
