@@ -74,7 +74,7 @@ interface PairingRow {
   code_expires_at: number | null;
   exchanged_at: number | null;
   renewed_at: number | null;
-  /** When the refresh token that can still be used expires. */
+  /** When the newest refresh token expires: the one not used yet. */
   refresh_expires_at: number | null;
 }
 
@@ -262,7 +262,6 @@ export class PairingStore {
       `SELECT p.*, (
          SELECT max(expires_at) FROM tokens t
          WHERE t.grant_id = p.grant_id AND t.kind = 'refresh'
-           AND t.used_at IS NULL
        ) AS refresh_expires_at
        FROM pairing p WHERE p.endpoint = ?`,
       this.#endpoint,
