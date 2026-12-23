@@ -18,6 +18,9 @@ const BODY_TIMEOUT_MS = 10_000;
 /** Posts being read at once. They carry no credential, so they are capped. */
 const MAX_IN_FLIGHT = 16;
 
+/** Waiting for the database stops the whole server, so not for long. */
+const BUSY_TIMEOUT_MS = 250;
+
 /** RFC 7636: a 43 to 128 character verifier, and its SHA-256 in base64url. */
 const PKCE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
@@ -48,7 +51,7 @@ export interface PairingOptions extends PageOptions {
   readonly endpoint: string;
   /** This package's own SQLite file. Created if missing, in an existing directory. */
   readonly database: string;
-  /** Called once per sign-in request, for a log. It must not throw. */
+  /** Called once per sign-in request, for a log. What it throws is ignored. */
   readonly onEvent?: (event: PairingEvent) => void;
 }
 
@@ -128,8 +131,21 @@ export class Pairing {
     this.#options = options;
     this.#addresses = addressesOf(options.endpoint);
     this.challenge = `Bearer resource_metadata="${this.#addresses.resourceMetadata}"`;
-    this.#store = new PairingStore(options.database, options.endpoint);
-    this.#store.dropOtherEndpoints();
+    this.#store = new PairingStore(
+      options.database,
+      options.endpoint,
+      BUSY_TIMEOUT_MS,
+    );
+    try {
+      this.#store.dropOtherEndpoints();
+    } catch (cause) {
+      this.#store.close();
+      throw new PairingError(
+        'store_unreadable',
+        `cannot write ${options.database}`,
+        cause,
+      );
+    }
   }
 
   /** Whether `url`, a request's path with or without a query, is a sign-in route. */
@@ -157,7 +173,7 @@ export class Pairing {
       record.error = error;
       this.#unavailable(exchange);
     }
-    this.#options.onEvent?.({ route, status: res.statusCode, ...record });
+    this.#report({ route, status: res.statusCode, ...record });
   }
 
   /**
@@ -176,12 +192,12 @@ export class Pairing {
   }
 
   /**
-   * Whether a connection still stands: not revoked, replaced or ended. For
-   * work that outlives the request that started it. False when the database
-   * cannot be read.
+   * Whether a connection still stands: not revoked, replaced, ended or
+   * expired. For work that outlives the request that started it. False when
+   * the database cannot be read.
    */
   isActive(grantId: string): boolean {
-    return this.#read(() => this.#store.isActive(grantId)) ?? false;
+    return this.#read(() => this.#store.isActive(grantId, Date.now())) ?? false;
   }
 
   /**
@@ -534,12 +550,21 @@ export class Pairing {
     try {
       return body();
     } catch (error) {
-      this.#options.onEvent?.({
-        route: 'mcp',
-        outcome: 'internal_error',
-        error,
-      });
+      this.#report({ route: 'mcp', outcome: 'internal_error', error });
       return null;
+    }
+  }
+
+  /** A log that fails must not take the server down with it. */
+  #report(event: PairingEvent): void {
+    try {
+      // An async function is a valid `onEvent` too.
+      const logged: unknown = this.#options.onEvent?.(event);
+      if (logged instanceof Promise) {
+        logged.catch(() => undefined);
+      }
+    } catch {
+      // Ignored, as documented.
     }
   }
 }

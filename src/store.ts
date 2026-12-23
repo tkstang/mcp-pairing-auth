@@ -1,14 +1,13 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, lstatSync, openSync, type Stats } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { PairingError } from './errors.js';
 
-/** How long one process waits while the other holds the file's lock. */
-const BUSY_TIMEOUT_MS = 2000;
-
 const SCHEMA_VERSION = 1;
+/** Marks the file as this package's: "MPA1" in ASCII. */
+const APPLICATION_ID = 0x4d504131;
 
 /**
  * One connection at a time: `pairing` has at most one row, from the minting of
@@ -44,6 +43,7 @@ CREATE TABLE tokens (
 ) STRICT;
 
 PRAGMA user_version = ${String(SCHEMA_VERSION)};
+PRAGMA application_id = ${String(APPLICATION_ID)};
 `;
 
 /** The hashes and expiry times of a new access and refresh token. */
@@ -74,6 +74,8 @@ interface PairingRow {
   code_expires_at: number | null;
   exchanged_at: number | null;
   renewed_at: number | null;
+  /** When the refresh token that can still be used expires. */
+  refresh_expires_at: number | null;
 }
 
 /**
@@ -86,8 +88,12 @@ export class PairingStore {
   readonly #database: DatabaseSync;
   readonly #endpoint: string;
 
-  constructor(path: string, endpoint: string) {
-    this.#database = openPrivate(path);
+  /**
+   * `busyTimeoutMs`: how long a call waits, blocking its process, while the
+   * other process holds the file's lock.
+   */
+  constructor(path: string, endpoint: string, busyTimeoutMs: number) {
+    this.#database = openPrivate(resolve(path), busyTimeoutMs);
     this.#endpoint = endpoint;
   }
 
@@ -229,10 +235,10 @@ export class PairingStore {
     );
   }
 
-  /** Whether this connection has not been replaced, revoked or ended. */
-  isActive(grantId: string): boolean {
+  /** Whether this is the connection, and ChatGPT can still renew it. */
+  isActive(grantId: string, now: number): boolean {
     const row = this.#row();
-    return row?.grant_id === grantId && row.exchanged_at !== null;
+    return row?.grant_id === grantId && (row.refresh_expires_at ?? 0) > now;
   }
 
   /** End everything: the pairing code, a sign-in in progress, the connection. */
@@ -240,17 +246,9 @@ export class PairingStore {
     return this.#write(() => this.#run('DELETE FROM pairing') > 0);
   }
 
-  /** The row, and when its last usable refresh token expires. */
-  read(): { row: PairingRow; refreshExpiresAt: number | null } | null {
-    const row = this.#row();
-    if (row === undefined) {
-      return null;
-    }
-    const token = this.#get<{ expires_at: number | null }>(
-      `SELECT max(expires_at) AS expires_at FROM tokens
-       WHERE kind = 'refresh' AND used_at IS NULL`,
-    );
-    return { row, refreshExpiresAt: token?.expires_at ?? null };
+  /** The current row, as `status` reports it. */
+  read(): PairingRow | undefined {
+    return this.#row();
   }
 
   close(): void {
@@ -261,7 +259,12 @@ export class PairingStore {
 
   #row(): PairingRow | undefined {
     return this.#get<PairingRow>(
-      'SELECT * FROM pairing WHERE endpoint = ?',
+      `SELECT p.*, (
+         SELECT max(expires_at) FROM tokens t
+         WHERE t.grant_id = p.grant_id AND t.kind = 'refresh'
+           AND t.used_at IS NULL
+       ) AS refresh_expires_at
+       FROM pairing p WHERE p.endpoint = ?`,
       this.#endpoint,
     );
   }
@@ -322,7 +325,7 @@ function immediately<T>(database: DatabaseSync, body: () => T): T {
  * file of this user's at mode 0600, not a symlink, in a directory of this
  * user's that no one else can write.
  */
-function openPrivate(path: string): DatabaseSync {
+function openPrivate(path: string, busyTimeoutMs: number): DatabaseSync {
   const directory = statOf(dirname(path));
   if (directory === undefined || !directory.isDirectory()) {
     throw new PairingError(
@@ -352,7 +355,7 @@ function openPrivate(path: string): DatabaseSync {
   }
   let database: DatabaseSync | undefined;
   try {
-    database = new DatabaseSync(path, { timeout: BUSY_TIMEOUT_MS });
+    database = new DatabaseSync(path, { timeout: busyTimeoutMs });
     prepare(database);
     return database;
   } catch (cause) {
@@ -371,13 +374,18 @@ function prepare(database: DatabaseSync): void {
     const { user_version: version } = database
       .prepare('PRAGMA user_version')
       .get() as { user_version: number };
+    const { application_id: application } = database
+      .prepare('PRAGMA application_id')
+      .get() as { application_id: number };
     const { tables } = database
       .prepare('SELECT count(*) AS tables FROM sqlite_schema')
       .get() as { tables: number };
-    if (version === 0 && tables === 0) {
+    if (application === 0 && version === 0 && tables === 0) {
       database.exec(SCHEMA);
-    } else if (version !== SCHEMA_VERSION) {
-      throw new Error(`schema version ${String(version)}`);
+    } else if (application !== APPLICATION_ID || version !== SCHEMA_VERSION) {
+      throw new Error(
+        `application ${String(application)}, schema version ${String(version)}`,
+      );
     }
   });
 }

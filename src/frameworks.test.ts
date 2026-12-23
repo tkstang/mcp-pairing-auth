@@ -2,7 +2,7 @@ import express from 'express';
 import fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { ENDPOINT, Harness, refusal, tokensOf, type Mount } from './harness.js';
+import { ENDPOINT, Harness, tokensOf, type Mount } from './harness.js';
 
 /** The README's Express server, with the body parsers a real one has. */
 const expressServer: Mount = (pairing) => {
@@ -74,7 +74,6 @@ describe.each([
     const tokens = await server.connect();
     expect(await server.call(tokens.access_token)).toBe(200);
     await tokensOf(await server.renew(tokens.refresh_token));
-    expect(await refusal(await server.renew('unknown'))).toBe('invalid_grant');
   });
 });
 

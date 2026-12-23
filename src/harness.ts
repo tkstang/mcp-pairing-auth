@@ -105,11 +105,16 @@ export class Harness {
   readonly database = join(this.directory, 'pairing.sqlite');
   readonly events: PairingEvent[] = [];
   readonly #mount: Mount;
+  readonly #onEvent: (event: PairingEvent) => void;
   #pairing: Pairing | undefined;
   #server: Server | undefined;
 
-  constructor(mount: Mount = plainServer) {
+  constructor(
+    mount: Mount = plainServer,
+    onEvent?: (event: PairingEvent) => void,
+  ) {
     this.#mount = mount;
+    this.#onEvent = onEvent ?? ((event) => this.events.push(event));
   }
 
   get operator(): { endpoint: string; database: string } {
@@ -137,7 +142,7 @@ export class Harness {
       name: 'Notes',
       pairCommand: 'notes oauth pair',
       database: this.database,
-      onEvent: (event) => this.events.push(event),
+      onEvent: this.#onEvent,
     });
     const server = createServer(this.#mount(this.#pairing));
     this.#server = server;

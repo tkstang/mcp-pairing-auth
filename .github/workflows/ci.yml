@@ -54,5 +54,5 @@ jobs:
           package-manager-cache: false
 
       # Exercise emitted JavaScript without requiring a TypeScript loader on the floor.
-      - name: Smoke-test built library on Node 24.0.0
-        run: node scripts/ci/smoke-consumer.mjs
+      - name: Install and use the packed package on Node 24.0.0
+        run: bash scripts/ci/smoke-package.sh

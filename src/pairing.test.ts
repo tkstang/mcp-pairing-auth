@@ -406,6 +406,17 @@ describe('sign-in', () => {
     expect(server.pairing.isActive(second?.grantId ?? '')).toBe(false);
   });
 
+  it('calls a connection inactive once ChatGPT can no longer renew it', async () => {
+    const began = Date.now();
+    const { access_token: access } = await server.connect();
+    const grantId =
+      server.pairing.authenticate(`Bearer ${access}`)?.grantId ?? '';
+    at(began, 29 * DAY);
+    expect(server.pairing.isActive(grantId)).toBe(true);
+    at(began, 30 * DAY + HOUR);
+    expect(server.pairing.isActive(grantId)).toBe(false);
+  });
+
   it('keeps the connection across a restart, and drops it for good when the endpoint changes', async () => {
     const tokens = await server.connect();
     await server.stop();
@@ -485,7 +496,7 @@ describe('sign-in', () => {
     }
     expect(await server.call(tokens.access_token)).toBe(200);
     await tokensOf(await server.renew(tokens.refresh_token));
-  }, 15_000);
+  });
 
   it('accepts nobody once closed', async () => {
     const { access_token: access } = await server.connect();
@@ -598,6 +609,28 @@ describe('sign-in', () => {
     await server.start();
     await tokensOf(await server.renew(refresh));
   });
+});
+
+it.each([
+  [
+    'throws',
+    () => {
+      throw new Error('log failed');
+    },
+  ],
+  ['rejects', () => Promise.reject(new Error('log failed'))],
+])('keeps working when onEvent %s', async (_how, onEvent) => {
+  const server = new Harness(undefined, onEvent);
+  await server.start();
+  try {
+    const { access_token: access } = await server.connect();
+    expect(await server.call(access)).toBe(200);
+    // A request that is reported outside `handle`.
+    server.pairing.close();
+    expect(server.pairing.authenticate(`Bearer ${access}`)).toBeNull();
+  } finally {
+    await server.dispose();
+  }
 });
 
 describe('options', () => {

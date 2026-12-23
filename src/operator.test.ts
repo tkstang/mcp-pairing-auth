@@ -49,6 +49,11 @@ describe('operator commands', () => {
     const tokens = await tokensOf(
       await server.exchange(await server.approve(code)),
     );
+    expect(status(server.operator)).toEqual({
+      state: 'connected',
+      pairedAt: new Date(began),
+      expiresAt: new Date(began + 30 * DAY),
+    });
     at(began, DAY);
     await tokensOf(await server.renew(tokens.refresh_token));
     expect(status(server.operator)).toEqual({
@@ -99,7 +104,8 @@ describe('the database file', () => {
 
   it("is refused, and left alone, when it is another program's", () => {
     const other = new DatabaseSync(server.database);
-    other.exec('CREATE TABLE notes (text TEXT)');
+    // With a version of its own, which may well be the same number as ours.
+    other.exec('CREATE TABLE notes (text TEXT); PRAGMA user_version = 1');
     chmodSync(server.database, 0o600);
     refusedAs('store_unreadable');
     expect(other.prepare('SELECT name FROM sqlite_schema').all()).toMatchObject(

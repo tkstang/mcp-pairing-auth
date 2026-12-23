@@ -31,8 +31,8 @@ src/harness.ts    the test server (not published)
   owner's command are two processes on one file.
 - **Nothing secret leaves.** No code, token, verifier or `state` in an event, an
   error or a log. `pair` never returns the code.
-- **A failure is never `invalid_grant`.** That answer makes ChatGPT drop its
-  connection; a database error answers 503.
+- **A database error answers 503, never `invalid_grant`.** `invalid_grant` is for a
+  code or token that is no good: it makes ChatGPT drop its connection.
 - **Error codes, not messages.** Callers switch on `PairingError.code`.
 - **Imports** are same-directory (`./x.js`). Conventional Commits. No
   `CLAUDE.md`: `pnpm check:agents` rejects it.
@@ -42,7 +42,8 @@ src/harness.ts    the test server (not published)
 ## Verify
 
 `pnpm validate` runs every check on a clean checkout; CI runs it on Node 26 and
-then runs `node scripts/ci/smoke-consumer.mjs` against the build on Node 24.0.0.
+then installs the packed package and uses it on Node 24.0.0
+(`bash scripts/ci/smoke-package.sh`, after a build).
 Tests go through a real HTTP server, as a client sees it.
 
 ## Release

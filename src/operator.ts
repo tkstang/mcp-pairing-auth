@@ -6,6 +6,9 @@ import { PairingStore } from './store.js';
 /** How long a pairing code can be used. */
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 
+/** A command can wait for the server; nothing else is waiting on it. */
+const BUSY_TIMEOUT_MS = 2000;
+
 /** The same `endpoint` and `database` the server is opened with. */
 export interface OperatorOptions {
   readonly endpoint: string;
@@ -36,7 +39,8 @@ export interface PairingStatus {
  * Print a new pairing code, and end the current connection. The code goes to
  * a terminal or nowhere: it is not returned, and `not_a_terminal` is thrown
  * before anything changes when the output is a pipe or a file, as it is for
- * most agents. The owner reads it, not a program.
+ * most agents. That guards against a careless program, not a hostile one: any
+ * process running as this user can fake a terminal or write the database.
  */
 export function pair(
   options: OperatorOptions,
@@ -66,14 +70,13 @@ export function revoke(options: OperatorOptions): boolean {
 
 export function status(options: OperatorOptions): PairingStatus {
   return withStore(options, (store) => {
-    const found = store.read();
-    if (found === null) {
+    const row = store.read();
+    if (row === undefined) {
       return { state: 'none' };
     }
-    const { row, refreshExpiresAt } = found;
     const connected = row.exchanged_at !== null;
     const expiresAt = connected
-      ? (refreshExpiresAt ?? 0)
+      ? (row.refresh_expires_at ?? 0)
       : (row.code_expires_at ?? row.pairing_expires_at);
     if (expiresAt <= Date.now()) {
       return { state: 'none' };
@@ -94,7 +97,11 @@ function withStore<T>(
   body: (store: PairingStore) => T,
 ): T {
   addressesOf(options.endpoint);
-  const store = new PairingStore(options.database, options.endpoint);
+  const store = new PairingStore(
+    options.database,
+    options.endpoint,
+    BUSY_TIMEOUT_MS,
+  );
   try {
     return body(store);
   } finally {

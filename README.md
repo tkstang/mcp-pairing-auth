@@ -24,7 +24,8 @@ its client ID and redirect address are fixed in the code.
 npm install @tkstang/mcp-pairing-auth
 ```
 
-It needs Node.js 24 or newer and has no dependencies. It uses `node:sqlite`,
+It needs Node.js 24 or newer on macOS or Linux (it relies on Unix file ownership
+and modes, so not Windows), and has no dependencies. It uses `node:sqlite`,
 which prints an experimental warning on some Node 24 releases.
 
 ## Add it to a server
@@ -44,8 +45,13 @@ const pairing = openPairing({
 });
 
 createServer((req, res) => {
+  // Your `Host` check, if you have one, goes first.
   if (pairing.serves(req.url)) {
     void pairing.handle(req, res);
+    return;
+  }
+  if (req.url !== '/mcp') {
+    res.writeHead(404).end();
     return;
   }
   // Your own token first, then ChatGPT's.
@@ -106,8 +112,12 @@ revoke(options); // ends the connection from the next request
 status(options); // { state: 'none' | 'waiting' | 'connected', ... }
 ```
 
-`pair` prints to a terminal or fails with `not_a_terminal`, so an agent whose
-output is captured cannot get a code by running it. Over SSH, use `ssh -t`.
+`pair` prints to a terminal or fails with `not_a_terminal`, so an agent that
+simply runs it gets no code. Over SSH, use `ssh -t`.
+
+That stops an accident, not an attack. Anything running as the server's user can
+fake a terminal or write the database, so do not run a program you do not trust
+as that user.
 
 ## Make it reachable
 
@@ -147,16 +157,19 @@ Opens the database and returns a `Pairing`. It throws a `PairingError` with a
 
 `grantId` is new for each pairing and stays the same through renewals. `onEvent`
 gets the route, the status, the outcome and the `grantId`, never a code or a
-token.
+token. An error it throws is ignored.
 
 ### Lifetimes
 
-| Credential         | Lasts      | Use                                     |
-| ------------------ | ---------- | --------------------------------------- |
-| Pairing code       | 10 minutes | Once                                    |
-| Authorization code | 1 minute   | Once                                    |
-| Access token       | 1 hour     | Until it expires                        |
-| Refresh token      | 30 days    | Once: each renewal replaces both tokens |
+| Credential         | Lasts      | Use                                                 |
+| ------------------ | ---------- | --------------------------------------------------- |
+| Pairing code       | 10 minutes | Once                                                |
+| Authorization code | 1 minute   | Once                                                |
+| Access token       | 1 hour     | Until it expires                                    |
+| Refresh token      | 30 days    | Once: renewing gives a new access and refresh token |
+
+Renewing does not cancel the previous access token, which works until its own hour
+is up. When the connection ends, all of its tokens stop at once.
 
 You pair again after 30 days without a renewal, after `revoke`, and after a used
 refresh token is presented a second time. The server cannot tell that from a
@@ -172,6 +185,8 @@ stolen token, so it ends the connection.
 - Leave the database out of backups, since pairing again replaces it. If you
   restore an old copy, run `revoke` before the server starts: it could hold a
   connection you had ended.
+- Keep `Authorization` headers, request bodies, query strings and redirect
+  addresses of the sign-in routes out of your proxy's and framework's logs.
 - Your server decides what `chatgpt` may do. Anyone who controls your ChatGPT
   account has the same access.
 - Wrong codes are not counted. A code is 50 random bits and lasts 10 minutes, so
