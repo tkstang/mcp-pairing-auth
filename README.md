@@ -56,6 +56,7 @@ which prints an experimental warning on some Node 24 releases.
 
 ```ts
 import { createServer } from 'node:http';
+
 import { chatgpt, claude, openPairing } from '@tkstang/mcp-pairing-auth';
 
 const pairing = openPairing({
