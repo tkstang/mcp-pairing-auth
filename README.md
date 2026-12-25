@@ -21,11 +21,11 @@ provider. Clients that can send a header can keep using a token you give them.
 You list the apps that may ask. Each has its own code, its own connection and its
 own name in your server.
 
-| App                                   | Use                  | Tried with the real app                                                                                         |
-| ------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------- |
-| ChatGPT                               | The `chatgpt` preset | Not with this package. The code it was taken from has been, on the web and in a voice session, in December 2026 |
-| Claude on the web, desktop and mobile | The `claude` preset  | No. It uses the identity Claude publishes                                                                       |
-| Another app                           | Your own entry       | No                                                                                                              |
+| App                                   | Use                  | Tried with the real app                                                                  |
+| ------------------------------------- | -------------------- | ---------------------------------------------------------------------------------------- |
+| ChatGPT                               | The `chatgpt` preset | Yes, with three servers in December 2026. Two of them have also seen it renew its access |
+| Claude on the web, desktop and mobile | The `claude` preset  | No. It uses the identity Claude publishes                                                |
+| Another app                           | Your own entry       | No                                                                                       |
 
 An entry of your own needs an OAuth client ID and one redirect address that stay
 the same, either published by the app or entered in its settings:
